@@ -21,7 +21,7 @@ const SESSION_DIR = path.resolve(
 );
 const SERVICE_ACCOUNT_JSON =
   process.env.FIREBASE_SERVICE_ACCOUNT_JSON || process.env.FIREBASE_SERVICE_ACCOUNT || '';
-const APP_VERSION = '1.4.3';
+const APP_VERSION = '1.4.1';
 
 const app = express();
 app.disable('x-powered-by');
@@ -54,20 +54,6 @@ try {
 }
 
 const logger = pino({ level: process.env.LOG_LEVEL || 'info' });
-
-/*
- * Sumber pesan untuk endpoint /send-type.
- * Ganti isi fungsi ini dengan modul asli Anda, misalnya:
- *   import api from './api.js';
- * atau:
- *   import { namaFungsiYangSudahAda } from './services/message.js';
- */
-const api = {
-  async namaFungsiYangSudahAda() {
-    return 'Uji koneksi API: pesan teks biasa.';
-  }
-};
-
 const runtime = {
   socket: null,
   state: 'idle',
@@ -83,7 +69,8 @@ const runtime = {
   reconnectTimer: null,
   manualDisconnect: false,
   sessionResetPromise: null,
-  waWebVersion: null
+  waWebVersion: null,
+  lastSendAt: 0
 };
 
 async function ownerOnly(req, res, next) {
@@ -124,38 +111,6 @@ function phoneFromCreds(creds) {
   const raw = String(creds?.me?.id || '');
   const number = raw.split('@')[0].split(':')[0].replace(/\D/g, '');
   return /^\d{10,15}$/.test(number) ? number : '';
-}
-
-/*
- * Normalisasi JID WhatsApp.
- * Menerima:
- *   - "6281234567890"
- *   - "+62 812-3456-7890"
- *   - "6281234567890@c.us"
- *   - "6281234567890@s.whatsapp.net"
- *   - "123456789-987654321@g.us" (grup, dilewatkan apa adanya jika valid)
- * Mengembalikan JID Baileys atau null bila tidak valid.
- */
-function normalizeJid(input) {
-  const raw = String(input || '').trim();
-  if (!raw) return null;
-
-  // Grup: biarkan format aslinya
-  if (/@g\.us$/i.test(raw)) {
-    const local = raw.split('@')[0];
-    if (/^\d{5,25}(-\d{5,25})?$/.test(local)) {
-      return `${local}@g.us`;
-    }
-    return null;
-  }
-
-  // Buang suffix @... jika ada, ambil bagian nomor
-  const numberPart = raw.split('@')[0].replace(/\D/g, '');
-
-  // Nomor harus 10–15 digit dan tidak diawali 0
-  if (!/^[1-9]\d{9,14}$/.test(numberPart)) return null;
-
-  return `${numberPart}@s.whatsapp.net`;
 }
 
 async function clearStaleAuthState(reason) {
@@ -513,45 +468,62 @@ const pairHandler = async (req, res) => {
 };
 app.post(['/api/whatsapp/connect', '/api/whatsapp/pair'], ownerOnly, pairHandler);
 
-/*
- * Endpoint /send-type dan /send.
- * Body yang diterima:
- *   { "jid": "6281234567890" }                  -> text dari api.namaFungsiYangSudahAda()
- *   { "number": "6281234567890" }               -> alias jid
- *   { "jid": "6281234567890", "text": "halo" }  -> text dari body (menimpa)
- *   { "jid": "123456789-987654321@g.us" }       -> kirim ke grup
- * Pola pengiriman:
- *   const message = await api.namaFungsiYangSudahAda();
- *   const payload = { text: message };
- *   const result = await runtime.socket.sendMessage(jid, payload);
- */
+// SEND NOW: pengiriman pesan biasa yang aman.
+// Field `payload` tetap diterima agar kontrak API lama tidak rusak, tetapi
+// tidak dieksekusi sebagai perintah/kode. Jika ada payload, nilainya hanya
+// dijadikan isi pesan teks biasa.
 const sendTypeHandler = async (req, res) => {
-  if (!runtime.socket || runtime.state !== 'connected') {
-    return res.status(409).json({ error: 'WhatsApp belum terhubung. Lakukan CONNECT terlebih dahulu.' });
+  const targetNumber = String(req.body?.targetNumber || req.body?.target || req.body?.number || '').replace(/\D/g, '');
+  const rawMessage = req.body?.message;
+  const rawPayload = req.body?.payload;
+
+  let message = '';
+  if (rawMessage !== undefined && rawMessage !== null) {
+    message = typeof rawMessage === 'string'
+      ? rawMessage.trim()
+      : JSON.stringify(rawMessage);
+  } else if (rawPayload !== undefined && rawPayload !== null) {
+    message = typeof rawPayload === 'string'
+      ? rawPayload.trim()
+      : JSON.stringify(rawPayload);
   }
 
-  const rawJid = req.body?.jid ?? req.body?.number ?? '';
-  const jid = normalizeJid(rawJid);
-
-  if (!jid) {
-    return res.status(400).json({
-      error: 'Nomor tidak valid. Kirim nomor dengan kode negara, contoh 6281234567890, +62 812-3456-7890, atau 6281234567890@s.whatsapp.net.'
-    });
+  if (!/^\d{10,15}$/.test(targetNumber)) {
+    return res.status(400).json({ error: 'TARGET NUMBER harus 10–15 digit dan memakai kode negara.' });
   }
-
-  const bodyText = typeof req.body?.text === 'string' ? req.body.text.trim() : '';
+  if (!message) {
+    return res.status(400).json({ error: 'Message atau payload wajib diisi.' });
+  }
+  if (message.length > 1000) {
+    return res.status(400).json({ error: 'Pesan maksimal 1000 karakter.' });
+  }
+  if (runtime.state !== 'connected' || !runtime.socket) {
+    return res.status(409).json({ error: 'WhatsApp pengirim belum CONNECTED. Selesaikan pairing terlebih dahulu.' });
+  }
+  if (Date.now() - runtime.lastSendAt < 8000) {
+    return res.status(429).json({ error: 'Tunggu 8 detik sebelum mengirim lagi.' });
+  }
 
   try {
-    const message = bodyText || await api.namaFungsiYangSudahAda();
+    const jid = `${targetNumber}@s.whatsapp.net`;
+    const result = await runtime.socket.sendMessage(jid, { text: message });
+    runtime.lastSendAt = Date.now();
+    logger.info({
+      targetLast4: targetNumber.slice(-4),
+      messageId: result?.key?.id || null,
+      sourceField: rawMessage !== undefined ? 'message' : rawPayload !== undefined ? 'payload' : 'default'
+    }, 'Owner sent ordinary WhatsApp text');
 
-    const payload = { text: message };
-
-    const result = await runtime.socket.sendMessage(jid, payload);
-
-    return res.json({ ok: true, id: result?.key?.id || null, jid, text: message });
+    return res.json({
+      ok: true,
+      message: 'Pesan WhatsApp berhasil dikirim.',
+      messageId: result?.key?.id || null,
+      target: targetNumber,
+      sourceField: rawMessage !== undefined ? 'message' : rawPayload !== undefined ? 'payload' : 'default'
+    });
   } catch (error) {
-    logger.error({ err: error, jid }, 'send-type failed');
-    return res.status(502).json({ error: error?.message || 'Gagal mengirim pesan.' });
+    logger.error({ err: error }, 'WhatsApp text send failed');
+    return res.status(502).json({ error: 'WhatsApp gagal mengirim pesan: ' + (error?.message || 'kesalahan tidak diketahui') });
   }
 };
 app.post(['/api/whatsapp/send-type', '/api/whatsapp/send'], ownerOnly, sendTypeHandler);
