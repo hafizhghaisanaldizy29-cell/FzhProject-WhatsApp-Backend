@@ -21,7 +21,7 @@ const SESSION_DIR = path.resolve(
 );
 const SERVICE_ACCOUNT_JSON =
   process.env.FIREBASE_SERVICE_ACCOUNT_JSON || process.env.FIREBASE_SERVICE_ACCOUNT || '';
-const APP_VERSION = '1.4.2';
+const APP_VERSION = '1.4.3';
 
 const app = express();
 app.disable('x-powered-by');
@@ -57,12 +57,10 @@ const logger = pino({ level: process.env.LOG_LEVEL || 'info' });
 
 /*
  * Sumber pesan untuk endpoint /send-type.
- * Ganti isi fungsi ini dengan panggilan API/modul asli Anda, misalnya:
+ * Ganti isi fungsi ini dengan modul asli Anda, misalnya:
  *   import api from './api.js';
  * atau:
  *   import { namaFungsiYangSudahAda } from './services/message.js';
- * Selama modul asli belum ada, fungsi ini mengembalikan teks uji statis
- * sehingga endpoint tidak error.
  */
 const api = {
   async namaFungsiYangSudahAda() {
@@ -126,6 +124,38 @@ function phoneFromCreds(creds) {
   const raw = String(creds?.me?.id || '');
   const number = raw.split('@')[0].split(':')[0].replace(/\D/g, '');
   return /^\d{10,15}$/.test(number) ? number : '';
+}
+
+/*
+ * Normalisasi JID WhatsApp.
+ * Menerima:
+ *   - "6281234567890"
+ *   - "+62 812-3456-7890"
+ *   - "6281234567890@c.us"
+ *   - "6281234567890@s.whatsapp.net"
+ *   - "123456789-987654321@g.us" (grup, dilewatkan apa adanya jika valid)
+ * Mengembalikan JID Baileys atau null bila tidak valid.
+ */
+function normalizeJid(input) {
+  const raw = String(input || '').trim();
+  if (!raw) return null;
+
+  // Grup: biarkan format aslinya
+  if (/@g\.us$/i.test(raw)) {
+    const local = raw.split('@')[0];
+    if (/^\d{5,25}(-\d{5,25})?$/.test(local)) {
+      return `${local}@g.us`;
+    }
+    return null;
+  }
+
+  // Buang suffix @... jika ada, ambil bagian nomor
+  const numberPart = raw.split('@')[0].replace(/\D/g, '');
+
+  // Nomor harus 10–15 digit dan tidak diawali 0
+  if (!/^[1-9]\d{9,14}$/.test(numberPart)) return null;
+
+  return `${numberPart}@s.whatsapp.net`;
 }
 
 async function clearStaleAuthState(reason) {
@@ -485,6 +515,11 @@ app.post(['/api/whatsapp/connect', '/api/whatsapp/pair'], ownerOnly, pairHandler
 
 /*
  * Endpoint /send-type dan /send.
+ * Body yang diterima:
+ *   { "jid": "6281234567890" }                  -> text dari api.namaFungsiYangSudahAda()
+ *   { "number": "6281234567890" }               -> alias jid
+ *   { "jid": "6281234567890", "text": "halo" }  -> text dari body (menimpa)
+ *   { "jid": "123456789-987654321@g.us" }       -> kirim ke grup
  * Pola pengiriman:
  *   const message = await api.namaFungsiYangSudahAda();
  *   const payload = { text: message };
@@ -495,15 +530,19 @@ const sendTypeHandler = async (req, res) => {
     return res.status(409).json({ error: 'WhatsApp belum terhubung. Lakukan CONNECT terlebih dahulu.' });
   }
 
-  const jid = String(req.body?.jid || '').trim();
-  if (!/^\d{10,15}@s\.whatsapp\.net$/.test(jid)) {
+  const rawJid = req.body?.jid ?? req.body?.number ?? '';
+  const jid = normalizeJid(rawJid);
+
+  if (!jid) {
     return res.status(400).json({
-      error: 'jid harus berformat <nomor>@s.whatsapp.net, contoh 6281234567890@s.whatsapp.net.'
+      error: 'Nomor tidak valid. Kirim nomor dengan kode negara, contoh 6281234567890, +62 812-3456-7890, atau 6281234567890@s.whatsapp.net.'
     });
   }
 
+  const bodyText = typeof req.body?.text === 'string' ? req.body.text.trim() : '';
+
   try {
-    const message = await api.namaFungsiYangSudahAda();
+    const message = bodyText || await api.namaFungsiYangSudahAda();
 
     const payload = { text: message };
 
