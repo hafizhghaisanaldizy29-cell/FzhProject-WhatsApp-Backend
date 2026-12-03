@@ -15,5 +15,10 @@
     "express": "^4.21.2",
     "firebase-admin": "^13.0.2",
     "pino": "^9.6.0"
+  },
+  "allowScripts": {
+    "@whiskeysockets/baileys@6.7.24": true,
+    "protobufjs@7.6.6": true,
+    "@firebase/util@1.15.3": true
   }
 }
