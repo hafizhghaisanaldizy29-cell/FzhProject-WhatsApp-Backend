@@ -1,21 +1,26 @@
 import express from 'express';
 import cors from 'cors';
 import admin from 'firebase-admin';
-import {
-  makeWASocket,
+import makeWASocket, {
   useMultiFileAuthState,
-  DisconnectReason,
-  fetchLatestWaWebVersion
+  DisconnectReason
 } from '@whiskeysockets/baileys';
 import pino from 'pino';
 import path from 'node:path';
 import fs from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const __dirname = path.dirname(
+  fileURLToPath(import.meta.url)
+);
 
-const PORT = Number(process.env.PORT || 3000);
-const OWNER_EMAIL = String(process.env.OWNER_EMAIL || '')
+const PORT = Number(
+  process.env.PORT || 3000
+);
+
+const OWNER_EMAIL = String(
+  process.env.OWNER_EMAIL || ''
+)
   .trim()
   .toLowerCase();
 
@@ -34,7 +39,11 @@ const FRONTEND_ORIGINS = rawOrigins
 const SESSION_DIR = path.resolve(
   process.env.SESSION_DIR ||
   process.env.AUTH_DIR ||
-  path.join(__dirname, 'data', 'auth')
+  path.join(
+    __dirname,
+    'data',
+    'auth'
+  )
 );
 
 const SERVICE_ACCOUNT_JSON =
@@ -54,21 +63,29 @@ app.use(
 
 app.use(
   cors({
-    origin(origin, cb) {
+    origin(origin, callback) {
       if (
         !origin ||
         FRONTEND_ORIGINS.length === 0 ||
-        FRONTEND_ORIGINS.includes(origin.replace(/\/$/, ''))
+        FRONTEND_ORIGINS.includes(
+          origin.replace(/\/$/, '')
+        )
       ) {
-        return cb(null, true);
+        return callback(null, true);
       }
 
-      return cb(
-        new Error(`Origin tidak diizinkan: ${origin}`)
+      return callback(
+        new Error(
+          `Origin tidak diizinkan: ${origin}`
+        )
       );
     },
 
-    methods: ['GET', 'POST', 'OPTIONS'],
+    methods: [
+      'GET',
+      'POST',
+      'OPTIONS'
+    ],
 
     allowedHeaders: [
       'Content-Type',
@@ -100,10 +117,15 @@ if (!OWNER_EMAIL) {
 
 try {
   const serviceAccount =
-    JSON.parse(SERVICE_ACCOUNT_JSON);
+    JSON.parse(
+      SERVICE_ACCOUNT_JSON
+    );
 
   admin.initializeApp({
-    credential: admin.credential.cert(serviceAccount)
+    credential:
+      admin.credential.cert(
+        serviceAccount
+      )
   });
 
 } catch (error) {
@@ -121,7 +143,9 @@ try {
    ========================================================= */
 
 const logger = pino({
-  level: process.env.LOG_LEVEL || 'info'
+  level:
+    process.env.LOG_LEVEL ||
+    'info'
 });
 
 
@@ -138,7 +162,8 @@ const runtime = {
 
   phone: null,
 
-  message: 'Belum ada sesi WhatsApp.',
+  message:
+    'Belum ada sesi WhatsApp.',
 
   pairingRequested: false,
 
@@ -158,7 +183,8 @@ const runtime = {
 
   manualDisconnect: false,
 
-  waWebVersion: null
+  waWebVersion:
+    null
 };
 
 
@@ -166,26 +192,42 @@ const runtime = {
    OWNER AUTH
    ========================================================= */
 
-async function ownerOnly(req, res, next) {
+async function ownerOnly(
+  req,
+  res,
+  next
+) {
   try {
     const header =
-      req.headers.authorization || '';
+      req.headers.authorization ||
+      '';
 
-    if (!header.startsWith('Bearer ')) {
+    if (
+      !header.startsWith(
+        'Bearer '
+      )
+    ) {
       return res.status(401).json({
         error:
           'Token login website tidak ditemukan.'
       });
     }
 
-    const token = header.slice(7);
+    const token =
+      header.slice(7);
 
     const decoded =
-      await admin.auth().verifyIdToken(token);
+      await admin
+        .auth()
+        .verifyIdToken(token);
+
+    const email =
+      String(
+        decoded.email || ''
+      ).toLowerCase();
 
     if (
-      String(decoded.email || '')
-        .toLowerCase() !== OWNER_EMAIL
+      email !== OWNER_EMAIL
     ) {
       return res.status(403).json({
         error:
@@ -214,7 +256,8 @@ function publicStatus() {
   return {
     ok: true,
 
-    state: runtime.state,
+    state:
+      runtime.state,
 
     pairingCode:
       runtime.pairingCode,
@@ -229,15 +272,73 @@ function publicStatus() {
 
 
 /* =========================================================
-   SOCKET GENERATION
+   CURRENT SOCKET
    ========================================================= */
 
-function isCurrent(generation, sock) {
+function isCurrent(
+  generation,
+  socket
+) {
   return (
     !runtime.manualDisconnect &&
-    runtime.generation === generation &&
-    runtime.socket === sock
+    runtime.generation ===
+      generation &&
+    runtime.socket ===
+      socket
   );
+}
+
+
+/* =========================================================
+   VERSION CONFIGURATION
+   ========================================================= */
+
+/*
+ * WA_WEB_VERSION bersifat OPTIONAL.
+ *
+ * Contoh Railway Variable:
+ *
+ * WA_WEB_VERSION=2.x.x
+ *
+ * Jangan memasukkan angka versi secara asal.
+ * Jika variable kosong, versi tidak dipaksa.
+ */
+
+function getConfiguredVersion() {
+  const raw =
+    String(
+      process.env.WA_WEB_VERSION ||
+      ''
+    ).trim();
+
+  if (!raw) {
+    return null;
+  }
+
+  const parts =
+    raw.split('.')
+      .map(Number);
+
+  if (
+    parts.length !== 3 ||
+    parts.some(
+      value =>
+        !Number.isInteger(
+          value
+        )
+      )
+  ) {
+    logger.warn(
+      {
+        value: raw
+      },
+      'WA_WEB_VERSION tidak valid; versi akan dibiarkan default'
+    );
+
+    return null;
+  }
+
+  return parts;
 }
 
 
@@ -252,7 +353,8 @@ function scheduleReconnect(
 ) {
   if (
     runtime.manualDisconnect ||
-    generation !== runtime.generation ||
+    generation !==
+      runtime.generation ||
     runtime.reconnectTimer
   ) {
     return;
@@ -260,13 +362,18 @@ function scheduleReconnect(
 
   runtime.reconnectAttempts += 1;
 
-  if (runtime.reconnectAttempts > 6) {
-    runtime.state = 'disconnected';
+  if (
+    runtime.reconnectAttempts >
+    6
+  ) {
+    runtime.state =
+      'disconnected';
 
     runtime.message =
       `WhatsApp belum berhasil tersambung setelah 6 percobaan. Penyebab terakhir: ${reason}. Coba CONNECT ulang.`;
 
-    runtime.reconnectTimer = null;
+    runtime.reconnectTimer =
+      null;
 
     logger.error(
       { reason },
@@ -276,124 +383,83 @@ function scheduleReconnect(
     return;
   }
 
-  runtime.state = 'connecting';
+  runtime.state =
+    'connecting';
 
   runtime.message =
     `WhatsApp menyambungkan ulang sesi (${runtime.reconnectAttempts}/6)…`;
 
-  const wait = Math.min(
-    delayMs *
-      (2 ** (runtime.reconnectAttempts - 1)),
-    15000
-  );
+  const wait =
+    Math.min(
+      delayMs *
+        (
+          2 **
+          (
+            runtime.reconnectAttempts -
+            1
+          )
+        ),
+      15000
+    );
 
   logger.warn(
     {
       reason,
-      attempt: runtime.reconnectAttempts,
+      attempt:
+        runtime.reconnectAttempts,
       wait
     },
     'Scheduling WhatsApp reconnect'
   );
 
   runtime.reconnectTimer =
-    setTimeout(async () => {
-      runtime.reconnectTimer = null;
-
-      if (
-        runtime.manualDisconnect ||
-        generation !== runtime.generation ||
-        !runtime.authState ||
-        !runtime.saveCreds
-      ) {
-        return;
-      }
-
-      try {
-        await openSocket(
-          runtime.phone,
-          runtime.authState,
-          runtime.saveCreds
-        );
-
-      } catch (error) {
-        logger.error(
-          { err: error },
-          'WhatsApp reconnect failed'
-        );
+    setTimeout(
+      async () => {
+        runtime.reconnectTimer =
+          null;
 
         if (
-          runtime.generation === generation
+          runtime.manualDisconnect ||
+          generation !==
+            runtime.generation ||
+          !runtime.authState ||
+          !runtime.saveCreds
         ) {
-          runtime.state = 'disconnected';
-
-          runtime.message =
-            `Gagal menyambungkan ulang: ${error?.message || 'kesalahan tidak diketahui'}`;
+          return;
         }
-      }
-    }, wait);
-}
 
+        try {
+          await openSocket(
+            runtime.phone,
+            runtime.authState,
+            runtime.saveCreds
+          );
 
-/* =========================================================
-   WHATSAPP WEB VERSION
-   ========================================================= */
+        } catch (error) {
+          logger.error(
+            {
+              err: error
+            },
+            'WhatsApp reconnect failed'
+          );
 
-async function resolveCurrentWhatsAppWebVersion() {
-  const result =
-    await fetchLatestWaWebVersion({
-      timeout: 10000,
+          if (
+            runtime.generation ===
+            generation
+          ) {
+            runtime.state =
+              'disconnected';
 
-      maxRedirects: 5,
-
-      headers: {
-        'User-Agent':
-          'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-
-        'Accept':
-          'text/javascript, application/javascript, */*;q=0.1',
-
-        'Accept-Language':
-          'en-US,en;q=0.9',
-
-        'Sec-Fetch-Dest':
-          'serviceworker',
-
-        'Sec-Fetch-Mode':
-          'same-origin',
-
-        'Sec-Fetch-Site':
-          'same-origin'
-      }
-    });
-
-  if (
-    !result?.isLatest ||
-    !Array.isArray(result.version) ||
-    result.version.length !== 3
-  ) {
-    const detail =
-      result?.error?.message ||
-      result?.error?.toString?.() ||
-      'client_revision tidak ditemukan';
-
-    throw new Error(
-      `Backend gagal membaca versi WhatsApp Web terbaru: ${detail}. Coba lagi setelah beberapa saat.`
+            runtime.message =
+              `Gagal menyambungkan ulang: ${
+                error?.message ||
+                'kesalahan tidak diketahui'
+              }`;
+          }
+        }
+      },
+      wait
     );
-  }
-
-  runtime.waWebVersion =
-    result.version.join('.');
-
-  logger.info(
-    {
-      waWebVersion:
-        runtime.waWebVersion
-    },
-    'Resolved live WhatsApp Web version'
-  );
-
-  return result.version;
 }
 
 
@@ -409,7 +475,8 @@ async function openSocket(
   const generation =
     ++runtime.generation;
 
-  runtime.authState = authState;
+  runtime.authState =
+    authState;
 
   runtime.saveCreds =
     saveCreds;
@@ -418,40 +485,110 @@ async function openSocket(
     phoneNumber;
 
   runtime.message =
-    'Memeriksa versi WhatsApp Web terbaru…';
+    'Membuka koneksi WhatsApp…';
 
-  const waVersion =
-    await resolveCurrentWhatsAppWebVersion();
+
+  /*
+   * PENTING:
+   *
+   * Tidak lagi memanggil
+   * fetchLatestWaWebVersion().
+   *
+   * Ini menghindari error HTTP 429
+   * dari endpoint versi WhatsApp Web.
+   */
+
+  const configuredVersion =
+    getConfiguredVersion();
+
+  if (configuredVersion) {
+    runtime.waWebVersion =
+      configuredVersion.join('.');
+
+    logger.info(
+      {
+        waWebVersion:
+          runtime.waWebVersion
+      },
+      'Using configured WhatsApp Web version'
+    );
+  } else {
+    runtime.waWebVersion =
+      null;
+
+    logger.info(
+      'Using Baileys default WhatsApp Web version'
+    );
+  }
+
 
   if (
-    runtime.generation !== generation ||
+    runtime.generation !==
+      generation ||
     runtime.manualDisconnect
   ) {
     return null;
   }
 
+
   runtime.message =
-    `Membuka koneksi WhatsApp Web versi ${runtime.waWebVersion}…`;
+    configuredVersion
+      ? `Membuka koneksi WhatsApp Web versi ${runtime.waWebVersion}…`
+      : 'Membuka koneksi WhatsApp Web menggunakan versi bawaan Baileys…';
+
+
+  /*
+   * Konfigurasi socket.
+   *
+   * Jika WA_WEB_VERSION tersedia,
+   * versi tersebut digunakan.
+   *
+   * Jika tidak tersedia,
+   * field version tidak dikirim sehingga
+   * Baileys memakai default-nya.
+   */
+
+  const socketOptions = {
+    auth:
+      authState,
+
+    logger,
+
+    markOnlineOnConnect:
+      false,
+
+    syncFullHistory:
+      false
+  };
+
+  if (configuredVersion) {
+    socketOptions.version =
+      configuredVersion;
+  }
+
 
   const sock =
-    makeWASocket({
-      version: waVersion,
+    makeWASocket(
+      socketOptions
+    );
 
-      auth: authState,
+  runtime.socket =
+    sock;
 
-      logger,
 
-      markOnlineOnConnect: false,
-
-      syncFullHistory: false
-    });
-
-  runtime.socket = sock;
+  /* -----------------------------------------------
+     CREDENTIALS
+     ----------------------------------------------- */
 
   sock.ev.on(
     'creds.update',
     saveCreds
   );
+
+
+  /* -----------------------------------------------
+     CONNECTION UPDATE
+     ----------------------------------------------- */
 
   sock.ev.on(
     'connection.update',
@@ -461,22 +598,27 @@ async function openSocket(
       lastDisconnect
     }) => {
       if (
-        runtime.generation !== generation ||
+        runtime.generation !==
+          generation ||
         runtime.manualDisconnect
       ) {
         return;
       }
 
-      /* -----------------------------------------------
-         PAIRING
-         ----------------------------------------------- */
+
+      /* =============================================
+         PAIRING CODE
+         ============================================= */
 
       if (
         qr &&
-        !sock.authState.creds.registered &&
+        !sock.authState
+          .creds
+          .registered &&
         !runtime.pairingRequested
       ) {
-        runtime.pairingRequested = true;
+        runtime.pairingRequested =
+          true;
 
         try {
           const code =
@@ -524,7 +666,10 @@ async function openSocket(
             'disconnected';
 
           runtime.message =
-            `WhatsApp gagal membuat kode pairing: ${error?.message || 'kesalahan tidak diketahui'}`;
+            `WhatsApp gagal membuat kode pairing: ${
+              error?.message ||
+              'kesalahan tidak diketahui'
+            }`;
 
           runtime.pairingCode =
             null;
@@ -533,18 +678,23 @@ async function openSocket(
             null;
 
           logger.error(
-            { err: error },
+            {
+              err: error
+            },
             'WhatsApp pairing code generation failed'
           );
         }
       }
 
 
-      /* -----------------------------------------------
-         CONNECTED
-         ----------------------------------------------- */
+      /* =============================================
+         OPEN
+         ============================================= */
 
-      if (connection === 'open') {
+      if (
+        connection ===
+        'open'
+      ) {
         if (
           !isCurrent(
             generation,
@@ -572,8 +722,9 @@ async function openSocket(
         logger.info(
           {
             phoneLast4:
-              String(phoneNumber || '')
-                .slice(-4)
+              String(
+                phoneNumber || ''
+              ).slice(-4)
           },
           'WhatsApp connection opened'
         );
@@ -582,11 +733,14 @@ async function openSocket(
       }
 
 
-      /* -----------------------------------------------
-         CLOSED
-         ----------------------------------------------- */
+      /* =============================================
+         CLOSE
+         ============================================= */
 
-      if (connection === 'close') {
+      if (
+        connection ===
+        'close'
+      ) {
         if (
           !isCurrent(
             generation,
@@ -600,13 +754,16 @@ async function openSocket(
           lastDisconnect?.error;
 
         const statusCode =
-          error?.output?.statusCode ??
+          error?.output
+            ?.statusCode ??
           error?.statusCode ??
           'unknown';
 
         const detail =
           error?.message ||
-          error?.output?.payload?.message ||
+          error?.output
+            ?.payload
+            ?.message ||
           'Tidak ada detail dari WhatsApp.';
 
         runtime.socket =
@@ -627,6 +784,10 @@ async function openSocket(
         );
 
 
+        /* -----------------------------------------
+           LOGGED OUT
+           ----------------------------------------- */
+
         if (
           statusCode ===
           DisconnectReason.loggedOut
@@ -643,6 +804,10 @@ async function openSocket(
           return;
         }
 
+
+        /* -----------------------------------------
+           RESTART REQUIRED
+           ----------------------------------------- */
 
         if (
           statusCode ===
@@ -664,17 +829,25 @@ async function openSocket(
         }
 
 
-        const permanent = [
-          DisconnectReason.badSession,
-          DisconnectReason.connectionReplaced,
-          DisconnectReason.forbidden,
-          DisconnectReason.multideviceMismatch
-        ].includes(statusCode);
+        /* -----------------------------------------
+           PERMANENT ERRORS
+           ----------------------------------------- */
+
+        const permanent =
+          [
+            DisconnectReason.badSession,
+            DisconnectReason.connectionReplaced,
+            DisconnectReason.forbidden,
+            DisconnectReason.multideviceMismatch
+          ].includes(
+            statusCode
+          );
 
 
         if (
           !permanent &&
-          runtime.reconnectAttempts < 6
+          runtime.reconnectAttempts <
+            6
         ) {
           scheduleReconnect(
             generation,
@@ -687,9 +860,7 @@ async function openSocket(
             'disconnected';
 
           runtime.message =
-            Number(statusCode) === 405
-              ? `WhatsApp menolak handshake koneksi (405). Versi Web yang dipakai backend: ${runtime.waWebVersion || 'tidak terdeteksi'}. Detail: ${detail}`
-              : `Koneksi WhatsApp ditutup oleh server (kode ${statusCode}). ${detail}`;
+            `Koneksi WhatsApp ditutup oleh server (kode ${statusCode}). ${detail}`;
         }
       }
     }
@@ -706,11 +877,14 @@ async function openSocket(
 async function startPairing(
   phoneNumber
 ) {
-  if (runtime.starting) {
+  if (
+    runtime.starting
+  ) {
     throw new Error(
       'Permintaan koneksi sedang diproses. Tunggu sebentar.'
     );
   }
+
 
   if (
     runtime.socket &&
@@ -718,10 +892,13 @@ async function startPairing(
       'connecting',
       'pairing',
       'connected'
-    ].includes(runtime.state)
+    ].includes(
+      runtime.state
+    )
   ) {
     if (
-      runtime.phone === phoneNumber
+      runtime.phone ===
+      phoneNumber
     ) {
       return publicStatus();
     }
@@ -731,7 +908,9 @@ async function startPairing(
     );
   }
 
-  runtime.starting = true;
+
+  runtime.starting =
+    true;
 
   runtime.manualDisconnect =
     false;
@@ -754,7 +933,10 @@ async function startPairing(
   runtime.reconnectAttempts =
     0;
 
-  if (runtime.reconnectTimer) {
+
+  if (
+    runtime.reconnectTimer
+  ) {
     clearTimeout(
       runtime.reconnectTimer
     );
@@ -763,13 +945,16 @@ async function startPairing(
   runtime.reconnectTimer =
     null;
 
+
   try {
     await fs.mkdir(
       SESSION_DIR,
       {
-        recursive: true
+        recursive:
+          true
       }
     );
+
 
     const {
       state,
@@ -779,58 +964,73 @@ async function startPairing(
         SESSION_DIR
       );
 
+
     await openSocket(
       phoneNumber,
       state,
       saveCreds
     );
 
+
     return await new Promise(
-      (resolve, reject) => {
+      (
+        resolve,
+        reject
+      ) => {
         const startedAt =
           Date.now();
 
         const timer =
-          setInterval(() => {
-            if (
-              runtime.pairingCode ||
-              runtime.state ===
-                'connected'
-            ) {
-              clearInterval(timer);
+          setInterval(
+            () => {
+              if (
+                runtime.pairingCode ||
+                runtime.state ===
+                  'connected'
+              ) {
+                clearInterval(
+                  timer
+                );
 
-              resolve(
-                publicStatus()
-              );
+                resolve(
+                  publicStatus()
+                );
 
-            } else if (
-              runtime.state ===
-              'disconnected'
-            ) {
-              clearInterval(timer);
+              } else if (
+                runtime.state ===
+                  'disconnected'
+              ) {
+                clearInterval(
+                  timer
+                );
 
-              reject(
-                new Error(
-                  runtime.message
-                )
-              );
+                reject(
+                  new Error(
+                    runtime.message
+                  )
+                );
 
-            } else if (
-              Date.now() -
-                startedAt >
-              45000
-            ) {
-              clearInterval(timer);
+              } else if (
+                Date.now() -
+                  startedAt >
+                45000
+              ) {
+                clearInterval(
+                  timer
+                );
 
-              reject(
-                new Error(
-                  'WhatsApp belum memberikan kode pairing dalam 45 detik. Periksa Railway Logs untuk detail koneksi, lalu coba lagi.'
-                )
-              );
-            }
-          }, 250);
-        }
-      );
+                reject(
+                  new Error(
+                    'WhatsApp belum memberikan kode pairing dalam 45 detik. Periksa Railway Logs untuk detail koneksi, lalu coba lagi.'
+                  )
+                );
+              }
+            },
+            250
+          );
+      }
+    );
+
   } catch (error) {
     runtime.socket =
       null;
@@ -867,10 +1067,13 @@ app.get(
         'Fzh Project WhatsApp API',
       version:
         '1.3.0',
+      baileys:
+        '6.7.18',
       waWebVersion:
         runtime.waWebVersion
     })
 );
+
 
 app.get(
   '/health',
@@ -881,10 +1084,13 @@ app.get(
         'Fzh Project WhatsApp API',
       version:
         '1.3.0',
+      baileys:
+        '6.7.18',
       waWebVersion:
         runtime.waWebVersion
     })
 );
+
 
 app.get(
   '/api/whatsapp/status',
@@ -897,17 +1103,24 @@ app.get(
 
 
 /* =========================================================
-   PAIRING
+   PAIRING ENDPOINT
    ========================================================= */
 
 const pairHandler =
-  async (req, res) => {
+  async (
+    req,
+    res
+  ) => {
     const phoneNumber =
       String(
         req.body?.phoneNumber ||
         req.body?.number ||
         ''
-      ).replace(/\D/g, '');
+      ).replace(
+        /\D/g,
+        ''
+      );
+
 
     if (
       !/^\d{10,15}$/.test(
@@ -919,6 +1132,7 @@ const pairHandler =
           'Nomor harus 10–15 digit dan menyertakan kode negara. Contoh Indonesia: 6281234567890.'
       });
     }
+
 
     try {
       return res.json(
@@ -936,6 +1150,7 @@ const pairHandler =
     }
   };
 
+
 app.post(
   [
     '/api/whatsapp/connect',
@@ -952,83 +1167,115 @@ app.post(
 
 const SAFE_TEST_TYPES = {
   crashinvis: {
-    label: 'CRASH INVIS',
-    id: 'crashinvis'
+    label:
+      'CRASH INVIS',
+    id:
+      'crashinvis'
   },
 
   delaycrash: {
-    label: 'DELAY CRASH',
-    id: 'delaycrash'
+    label:
+      'DELAY CRASH',
+    id:
+      'delaycrash'
   },
 
   megaCrashFusion: {
-    label: 'MEGA CRASH FUSION',
-    id: 'megaCrashFusion'
+    label:
+      'MEGA CRASH FUSION',
+    id:
+      'megaCrashFusion'
   },
 
   FrezeNewCrash: {
-    label: 'FREEZE NEW CRASH',
-    id: 'FrezeNewCrash'
+    label:
+      'FREEZE NEW CRASH',
+    id:
+      'FrezeNewCrash'
   },
 
   forceClick: {
-    label: 'FORCE CLICK',
-    id: 'forceClick'
+    label:
+      'FORCE CLICK',
+    id:
+      'forceClick'
   },
 
   CAllUi: {
-    label: 'CAllUi',
-    id: 'CAllUi'
+    label:
+      'CAllUi',
+    id:
+      'CAllUi'
   },
 
   CAllUinew: {
-    label: 'CAllUinew',
-    id: 'CAllUinew'
+    label:
+      'CAllUinew',
+    id:
+      'CAllUinew'
   },
 
   DELAY: {
-    label: 'DELAY',
-    id: 'DELAY'
+    label:
+      'DELAY',
+    id:
+      'DELAY'
   },
 
   DELAYCOROUSEL: {
-    label: 'DELAYCOROUSEL',
-    id: 'DELAYCOROUSEL'
+    label:
+      'DELAYCOROUSEL',
+    id:
+      'DELAYCOROUSEL'
   },
 
   DELAYCRASHNEW: {
-    label: 'DELAYCRASHNEW',
-    id: 'DELAYCRASHNEW'
+    label:
+      'DELAYCRASHNEW',
+    id:
+      'DELAYCRASHNEW'
   },
 
   DELAYDURATION: {
-    label: 'DELAYDURATION',
-    id: 'DELAYDURATION'
+    label:
+      'DELAYDURATION',
+    id:
+      'DELAYDURATION'
   },
 
   DOCUSQL: {
-    label: 'DOCUSQL',
-    id: 'DOCUSQL'
+    label:
+      'DOCUSQL',
+    id:
+      'DOCUSQL'
   },
 
   FORCECLICK: {
-    label: 'FORCECLICK',
-    id: 'FORCECLICK'
+    label:
+      'FORCECLICK',
+    id:
+      'FORCECLICK'
   },
 
   FORCEEXPIRE: {
-    label: 'FORCEEXPIRE',
-    id: 'FORCEEXPIRE'
+    label:
+      'FORCEEXPIRE',
+    id:
+      'FORCEEXPIRE'
   },
 
   FORCENEW: {
-    label: 'FORCENEW',
-    id: 'FORCENEW'
+    label:
+      'FORCENEW',
+    id:
+      'FORCENEW'
   },
 
   UiNEW: {
-    label: 'UiNEW',
-    id: 'UiNEW'
+    label:
+      'UiNEW',
+    id:
+      'UiNEW'
   }
 };
 
@@ -1038,14 +1285,21 @@ const SAFE_TEST_TYPES = {
    ========================================================= */
 
 const sendTypeHandler =
-  async (req, res) => {
+  async (
+    req,
+    res
+  ) => {
     const targetNumber =
       String(
         req.body?.targetNumber ||
         req.body?.target ||
         req.body?.number ||
         ''
-      ).replace(/\D/g, '');
+      ).replace(
+        /\D/g,
+        ''
+      );
+
 
     const bugType =
       String(
@@ -1054,11 +1308,12 @@ const sendTypeHandler =
         ''
       ).trim();
 
+
     const selected =
-      SAFE_TEST_TYPES[bugType];
+      SAFE_TEST_TYPES[
+        bugType
+      ];
 
-
-    /* TARGET */
 
     if (
       !/^\d{10,15}$/.test(
@@ -1072,8 +1327,6 @@ const sendTypeHandler =
     }
 
 
-    /* TYPE */
-
     if (!selected) {
       return res.status(400).json({
         error:
@@ -1081,8 +1334,6 @@ const sendTypeHandler =
       });
     }
 
-
-    /* CONNECTION */
 
     if (
       runtime.state !==
@@ -1095,8 +1346,6 @@ const sendTypeHandler =
       });
     }
 
-
-    /* RATE LIMIT */
 
     if (
       Date.now() -
@@ -1114,14 +1363,16 @@ const sendTypeHandler =
       runtime.lastSendAt =
         Date.now();
 
+
       const jid =
         `${targetNumber}@s.whatsapp.net`;
 
 
       /*
-       * Data tipe disimpan sebagai data biasa.
-       * Tidak ada kode yang dieksekusi pada
-       * perangkat penerima.
+       * Data uji aman.
+       *
+       * Tidak ada kode yang dieksekusi
+       * pada perangkat penerima.
        */
 
       const testData = {
@@ -1141,33 +1392,37 @@ const sendTypeHandler =
           false,
 
         timestamp:
-          new Date().toISOString()
+          new Date()
+            .toISOString()
       };
 
 
-      const message = [
-        'Fzh Project · Uji Tipe',
-        '',
-        `Tipe: ${selected.label}`,
-        `ID: ${selected.id}`,
-        '',
-        'Data uji berhasil dikirim.',
-        'Mode: SAFE_TEST',
-        'Executable: false'
-      ].join('\n');
+      const message =
+        [
+          'Fzh Project · Uji Tipe',
+          '',
+          `Tipe: ${selected.label}`,
+          `ID: ${selected.id}`,
+          '',
+          'Data uji berhasil dikirim.',
+          'Mode: SAFE_TEST',
+          'Executable: false'
+        ].join('\n');
 
 
       const result =
         await runtime.socket.sendMessage(
           jid,
           {
-            text: message
+            text:
+              message
           }
         );
 
 
       return res.json({
-        ok: true,
+        ok:
+          true,
 
         target:
           targetNumber,
@@ -1193,7 +1448,8 @@ const sendTypeHandler =
     } catch (error) {
       logger.error(
         {
-          err: error
+          err:
+            error
         },
         'WhatsApp test notification send failed'
       );
@@ -1227,23 +1483,33 @@ app.post(
 app.post(
   '/api/whatsapp/disconnect',
   ownerOnly,
-  async (_req, res) => {
+  async (
+    _req,
+    res
+  ) => {
     runtime.manualDisconnect =
       true;
 
-    runtime.generation += 1;
+    runtime.generation +=
+      1;
 
-    if (runtime.reconnectTimer) {
+
+    if (
+      runtime.reconnectTimer
+    ) {
       clearTimeout(
         runtime.reconnectTimer
       );
     }
 
+
     runtime.reconnectTimer =
       null;
 
+
     const socket =
       runtime.socket;
+
 
     runtime.socket =
       null;
@@ -1273,9 +1539,12 @@ app.post(
     if (socket) {
       try {
         await socket.logout();
+
       } catch {
         try {
-          socket.end(undefined);
+          socket.end(
+            undefined
+          );
         } catch {}
       }
     }
@@ -1285,13 +1554,17 @@ app.post(
       await fs.rm(
         SESSION_DIR,
         {
-          recursive: true,
-          force: true
+          recursive:
+            true,
+          force:
+            true
         }
       );
 
+
       runtime.message =
         'Sesi WhatsApp diputus dan data autentikasi pada backend dihapus.';
+
 
       return res.json(
         publicStatus()
@@ -1315,11 +1588,15 @@ app.post(
    ========================================================= */
 
 app.use(
-  (req, res) =>
-    res.status(404).json({
+  (
+    req,
+    res
+  ) => {
+    return res.status(404).json({
       error:
         `Endpoint tidak ditemukan: ${req.method} ${req.path}. Pastikan server.js terbaru sudah di-deploy di Railway.`
-    })
+    });
+  }
 );
 
 
@@ -1336,7 +1613,8 @@ app.use(
   ) => {
     logger.error(
       {
-        err: error
+        err:
+          error
       },
       'HTTP request failed'
     );
@@ -1351,7 +1629,7 @@ app.use(
 
 
 /* =========================================================
-   SERVER
+   START SERVER
    ========================================================= */
 
 app.listen(
@@ -1359,7 +1637,7 @@ app.listen(
   '0.0.0.0',
   () => {
     console.log(
-      `Fzh Project WhatsApp API v1.3.0 listening on ${PORT}; session directory: ${SESSION_DIR}`
+      `Fzh Project WhatsApp API v1.3.0 listening on ${PORT}; session directory: ${SESSION_DIR}; Baileys: 6.7.18`
     );
   }
 );
