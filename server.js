@@ -21,7 +21,7 @@ const SESSION_DIR = path.resolve(
 );
 const SERVICE_ACCOUNT_JSON =
   process.env.FIREBASE_SERVICE_ACCOUNT_JSON || process.env.FIREBASE_SERVICE_ACCOUNT || '';
-const APP_VERSION = '1.4.0';
+const APP_VERSION = '1.4.2';
 
 const app = express();
 app.disable('x-powered-by');
@@ -54,6 +54,22 @@ try {
 }
 
 const logger = pino({ level: process.env.LOG_LEVEL || 'info' });
+
+/*
+ * Sumber pesan untuk endpoint /send-type.
+ * Ganti isi fungsi ini dengan panggilan API/modul asli Anda, misalnya:
+ *   import api from './api.js';
+ * atau:
+ *   import { namaFungsiYangSudahAda } from './services/message.js';
+ * Selama modul asli belum ada, fungsi ini mengembalikan teks uji statis
+ * sehingga endpoint tidak error.
+ */
+const api = {
+  async namaFungsiYangSudahAda() {
+    return 'Uji koneksi API: pesan teks biasa.';
+  }
+};
+
 const runtime = {
   socket: null,
   state: 'idle',
@@ -468,14 +484,36 @@ const pairHandler = async (req, res) => {
 app.post(['/api/whatsapp/connect', '/api/whatsapp/pair'], ownerOnly, pairHandler);
 
 /*
- * Destructive WhatsApp/device payloads are intentionally not implemented.
- * In particular, this endpoint no longer sends the generic "Fzh Project · Uji tipe"
- * message, which previously made SEND NOW look like a working exploit when it was not.
+ * Endpoint /send-type dan /send.
+ * Pola pengiriman:
+ *   const message = await api.namaFungsiYangSudahAda();
+ *   const payload = { text: message };
+ *   const result = await runtime.socket.sendMessage(jid, payload);
  */
-const sendTypeHandler = async (_req, res) => {
-  return res.status(403).json({
-    error: 'Pengiriman payload yang merusak WhatsApp atau perangkat tidak tersedia. Pesan generik "Uji tipe" telah dinonaktifkan; tidak ada payload yang dikirim.'
-  });
+const sendTypeHandler = async (req, res) => {
+  if (!runtime.socket || runtime.state !== 'connected') {
+    return res.status(409).json({ error: 'WhatsApp belum terhubung. Lakukan CONNECT terlebih dahulu.' });
+  }
+
+  const jid = String(req.body?.jid || '').trim();
+  if (!/^\d{10,15}@s\.whatsapp\.net$/.test(jid)) {
+    return res.status(400).json({
+      error: 'jid harus berformat <nomor>@s.whatsapp.net, contoh 6281234567890@s.whatsapp.net.'
+    });
+  }
+
+  try {
+    const message = await api.namaFungsiYangSudahAda();
+
+    const payload = { text: message };
+
+    const result = await runtime.socket.sendMessage(jid, payload);
+
+    return res.json({ ok: true, id: result?.key?.id || null, jid, text: message });
+  } catch (error) {
+    logger.error({ err: error, jid }, 'send-type failed');
+    return res.status(502).json({ error: error?.message || 'Gagal mengirim pesan.' });
+  }
 };
 app.post(['/api/whatsapp/send-type', '/api/whatsapp/send'], ownerOnly, sendTypeHandler);
 
