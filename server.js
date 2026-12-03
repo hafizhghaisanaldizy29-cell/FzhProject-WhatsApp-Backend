@@ -1,7 +1,7 @@
 import express from 'express';
 import cors from 'cors';
 import admin from 'firebase-admin';
-import makeWASocket, { useMultiFileAuthState, DisconnectReason } from '@whiskeysockets/baileys';
+import makeWASocket, { useMultiFileAuthState, DisconnectReason, fetchLatestWaWebVersion } from '@whiskeysockets/baileys';
 import pino from 'pino';
 import path from 'node:path';
 import fs from 'node:fs/promises';
@@ -58,7 +58,8 @@ const runtime = {
   generation: 0,
   reconnectAttempts: 0,
   reconnectTimer: null,
-  manualDisconnect: false
+  manualDisconnect: false,
+  waWebVersion: null
 };
 
 async function ownerOnly(req, res, next) {
@@ -79,7 +80,8 @@ function publicStatus() {
     ok: true,
     state: runtime.state,
     pairingCode: runtime.pairingCode,
-    message: runtime.message
+    message: runtime.message,
+    waWebVersion: runtime.waWebVersion
   };
 }
 
@@ -116,12 +118,43 @@ function scheduleReconnect(generation, delayMs, reason) {
   }, wait);
 }
 
+async function resolveCurrentWhatsAppWebVersion() {
+  // A 405 Connection Failure can mean WhatsApp has rejected Baileys' bundled
+  // Web client revision. Resolve the live revision immediately before each socket.
+  const result = await fetchLatestWaWebVersion({
+    timeout: 10000,
+    maxRedirects: 5,
+    headers: {
+      'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+      'Accept': 'text/javascript, application/javascript, */*;q=0.1',
+      'Accept-Language': 'en-US,en;q=0.9',
+      'Sec-Fetch-Dest': 'serviceworker',
+      'Sec-Fetch-Mode': 'same-origin',
+      'Sec-Fetch-Site': 'same-origin'
+    }
+  });
+
+  if (!result?.isLatest || !Array.isArray(result.version) || result.version.length !== 3) {
+    const detail = result?.error?.message || result?.error?.toString?.() || 'client_revision tidak ditemukan';
+    throw new Error(`Backend gagal membaca versi WhatsApp Web terbaru: ${detail}. Coba lagi setelah beberapa saat.`);
+  }
+
+  runtime.waWebVersion = result.version.join('.');
+  logger.info({ waWebVersion: runtime.waWebVersion }, 'Resolved live WhatsApp Web version');
+  return result.version;
+}
+
 async function openSocket(phoneNumber, authState, saveCreds) {
   const generation = ++runtime.generation;
   runtime.authState = authState;
   runtime.saveCreds = saveCreds;
   runtime.phone = phoneNumber;
+  runtime.message = 'Memeriksa versi WhatsApp Web terbaru…';
+  const waVersion = await resolveCurrentWhatsAppWebVersion();
+  if (runtime.generation !== generation || runtime.manualDisconnect) return null;
+  runtime.message = `Membuka koneksi WhatsApp Web versi ${runtime.waWebVersion}…`;
   const sock = makeWASocket({
+    version: waVersion,
     auth: authState,
     logger,
     markOnlineOnConnect: false,
@@ -198,7 +231,9 @@ async function openSocket(phoneNumber, authState, saveCreds) {
         scheduleReconnect(generation, 1000, `kode ${statusCode}: ${detail}`);
       } else {
         runtime.state = 'disconnected';
-        runtime.message = `Koneksi WhatsApp ditutup oleh server (kode ${statusCode}). ${detail}`;
+        runtime.message = Number(statusCode) === 405
+          ? `WhatsApp menolak handshake koneksi (405). Versi Web yang dipakai backend: ${runtime.waWebVersion || 'tidak terdeteksi'}. Detail: ${detail}`
+          : `Koneksi WhatsApp ditutup oleh server (kode ${statusCode}). ${detail}`;
       }
     }
   });
@@ -242,13 +277,19 @@ async function startPairing(phoneNumber) {
         }
       }, 250);
     });
+  } catch (error) {
+    runtime.socket = null;
+    runtime.state = 'disconnected';
+    runtime.pairingCode = null;
+    runtime.message = error?.message || 'Gagal memulai koneksi WhatsApp.';
+    throw error;
   } finally {
     runtime.starting = false;
   }
 }
 
-app.get('/', (_req, res) => res.json({ ok: true, service: 'Fzh Project WhatsApp API', version: '1.2.0' }));
-app.get('/health', (_req, res) => res.json({ ok: true, service: 'Fzh Project WhatsApp API', version: '1.2.0' }));
+app.get('/', (_req, res) => res.json({ ok: true, service: 'Fzh Project WhatsApp API', version: '1.3.0', waWebVersion: runtime.waWebVersion }));
+app.get('/health', (_req, res) => res.json({ ok: true, service: 'Fzh Project WhatsApp API', version: '1.3.0', waWebVersion: runtime.waWebVersion }));
 app.get('/api/whatsapp/status', ownerOnly, (_req, res) => res.json(publicStatus()));
 
 const pairHandler = async (req, res) => {
@@ -327,5 +368,5 @@ app.use((error, _req, res, _next) => {
 });
 
 app.listen(PORT, '0.0.0.0', () => {
-  console.log(`Fzh Project WhatsApp API v1.2.0 listening on ${PORT}; session directory: ${SESSION_DIR}`);
+  console.log(`Fzh Project WhatsApp API v1.3.0 listening on ${PORT}; session directory: ${SESSION_DIR}`);
 });
