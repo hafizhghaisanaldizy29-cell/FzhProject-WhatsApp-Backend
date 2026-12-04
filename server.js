@@ -2025,126 +2025,61 @@ const SAFE_TEST_TYPES = {
 
 const sendTypeHandler =
   async (req, res) => {
-    const targetNumber =
-      normalizePhone(
-        req.body?.targetNumber ||
-        req.body?.target ||
-        req.body?.number
-      );
+    const targetNumber = normalizePhone(req.body?.targetNumber || req.body?.target || req.body?.number);
+    const bugType = String(req.body?.bugType || req.body?.type || '');
+    const label = SAFE_TEST_TYPES[bugType];
+    const payload = req.body?.payload;
 
-    const bugType =
-      String(
-        req.body?.bugType ||
-        req.body?.type ||
-        ''
-      );
+    if (!isValidPhone(targetNumber)) return res.status(400).json({ error: 'TARGET NUMBER harus 10–15 digit dan memakai kode negara.' });
+    if (!label) return res.status(400).json({ error: 'BUG TYPE tidak dikenal.' });
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return res.status(400).json({ error: 'Payload pesan tidak valid.' });
 
-    const label =
-      SAFE_TEST_TYPES[
-        bugType
-      ];
-    const messageText =
-      typeof req.body?.messageText === 'string'
-        ? req.body.messageText.trim()
-        : '';
+    const session = sessions.get(req.user.uid);
+    if (!session || session.state !== 'connected' || !session.socket) return res.status(409).json({ error: 'WhatsApp pengirim belum CONNECTED.' });
+    if (Date.now() - session.lastSendAt < 8000) return res.status(429).json({ error: 'Tunggu 8 detik sebelum mengirim lagi.' });
 
-    if (
-      !isValidPhone(
-        targetNumber
-      )
-    ) {
-      return res.status(400).json({
-        error:
-          'TARGET NUMBER harus 10–15 digit dan memakai kode negara.'
-      });
-    }
+    const validUrl = value => {
+      try { const u = new URL(String(value || '')); return ['https:', 'http:'].includes(u.protocol); }
+      catch { return false; }
+    };
+    const text = value => typeof value === 'string' && value.trim().length > 0 && value.length <= 4000;
+    const kind = String(payload.kind || '');
+    let content;
 
-    if (!label) {
-      return res.status(400).json({
-        error:
-          'BUG TYPE tidak dikenal.'
-      });
-    }
-
-    if (!messageText || messageText.length > 4000) {
-      return res.status(400).json({
-        error:
-          'messageText wajib berupa teks 1–4.000 karakter dari hasil return function.'
-      });
-    }
-
-    const session =
-      sessions.get(
-        req.user.uid
-      );
-
-    if (
-      !session ||
-      session.state !==
-        'connected' ||
-      !session.socket
-    ) {
-      return res.status(409).json({
-        error:
-          'WhatsApp pengirim belum CONNECTED.'
-      });
-    }
-
-    if (
-      Date.now() -
-        session.lastSendAt <
-      8000
-    ) {
-      return res.status(429).json({
-        error:
-          'Tunggu 8 detik sebelum mengirim lagi.'
-      });
+    if (kind === 'text') {
+      if (!text(payload.text)) return res.status(400).json({ error: 'Teks wajib diisi (maksimal 4.000 karakter).' });
+      content = { text: payload.text };
+    } else if (kind === 'image' || kind === 'video') {
+      if (!validUrl(payload.url)) return res.status(400).json({ error: 'URL media harus berupa URL HTTP/HTTPS yang valid.' });
+      if (String(payload.caption || '').length > 1500) return res.status(400).json({ error: 'Caption maksimal 1.500 karakter.' });
+      content = kind === 'image' ? { image: { url: payload.url }, caption: payload.caption || '' } : { video: { url: payload.url }, caption: payload.caption || '' };
+    } else if (kind === 'document') {
+      if (!validUrl(payload.url)) return res.status(400).json({ error: 'URL dokumen harus berupa URL HTTP/HTTPS yang valid.' });
+      const mimetype = String(payload.mimetype || 'application/octet-stream').slice(0, 120);
+      const fileName = String(payload.fileName || 'document').slice(0, 120);
+      content = { document: { url: payload.url }, mimetype, fileName };
+    } else if (kind === 'location') {
+      const latitude = Number(payload.latitude), longitude = Number(payload.longitude);
+      if (!Number.isFinite(latitude) || latitude < -90 || latitude > 90 || !Number.isFinite(longitude) || longitude < -180 || longitude > 180) return res.status(400).json({ error: 'Koordinat lokasi tidak valid.' });
+      content = { location: { degreesLatitude: latitude, degreesLongitude: longitude, name: String(payload.name || '').slice(0, 100), address: String(payload.address || '').slice(0, 300) } };
+    } else if (kind === 'poll') {
+      const name = String(payload.name || '').trim();
+      const values = Array.isArray(payload.values) ? payload.values.map(v => String(v).trim()).filter(Boolean) : [];
+      const selectableCount = Number(payload.selectableCount ?? 1);
+      if (!name || name.length > 250 || values.length < 2 || values.length > 12 || values.some(v => v.length > 100) || !Number.isInteger(selectableCount) || selectableCount < 1 || selectableCount > values.length) return res.status(400).json({ error: 'Polling membutuhkan judul dan 2–12 pilihan valid.' });
+      content = { poll: { name, values, selectableCount } };
+    } else {
+      return res.status(400).json({ error: 'Jenis payload tidak didukung. Gunakan text, image, video, document, location, atau poll.' });
     }
 
     try {
-      session.lastSendAt =
-        Date.now();
-
-      const jid =
-        `${targetNumber}@s.whatsapp.net`;
-
-      const result =
-        await session.socket.sendMessage(
-          jid,
-          {
-            text: messageText
-          }
-        );
-
-      return res.json({
-        ok: true,
-        message:
-          `Pesan hasil function ${label} berhasil dikirim.`,
-        messageId:
-          result?.key?.id ||
-          null,
-        target:
-          targetNumber,
-        bugType
-      });
+      session.lastSendAt = Date.now();
+      const jid = `${targetNumber}@s.whatsapp.net`;
+      const result = await session.socket.sendMessage(jid, content);
+      return res.json({ ok: true, message: `Function ${label}: pesan ${kind} berhasil dikirim.`, messageId: result?.key?.id || null, target: targetNumber, bugType, kind });
     } catch (error) {
-      logger.error(
-        {
-          err: error,
-          uid:
-            req.user.uid
-        },
-        'WhatsApp test notification failed'
-      );
-
-      return res.status(502).json({
-        error:
-          'WhatsApp gagal mengirim notifikasi: ' +
-          (
-            error?.message ||
-            'kesalahan tidak diketahui'
-          )
-      });
+      logger.error({ err: error, uid: req.user.uid }, 'WhatsApp function message failed');
+      return res.status(502).json({ error: 'WhatsApp gagal mengirim pesan: ' + (error?.message || 'kesalahan tidak diketahui') });
     }
   };
 
