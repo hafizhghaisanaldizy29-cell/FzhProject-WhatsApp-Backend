@@ -676,6 +676,35 @@ function scheduleReconnect(
 |--------------------------------------------------------------------------
 */
 
+async function resolveWhatsAppWebVersion() {
+  // Jangan memakai versi bawaan Baileys yang dapat tertinggal dari server WhatsApp.
+  // HTTP 405 pada handshake saat ini cocok dengan penolakan client_revision lama.
+  const response = await fetch('https://web.whatsapp.com/sw.js', {
+    method: 'GET',
+    headers: {
+      'sec-fetch-site': 'none',
+      'user-agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+      'accept': '*/*',
+      'accept-language': 'en-US,en;q=0.9'
+    },
+    signal: AbortSignal.timeout(12000)
+  });
+
+  if (!response.ok) {
+    throw new Error(`Gagal mengambil versi WhatsApp Web: HTTP ${response.status}`);
+  }
+
+  const body = await response.text();
+  const match = body.match(/\\?"client_revision\\?":\s*(\d+)/);
+  const revision = Number(match?.[1]);
+
+  if (!Number.isSafeInteger(revision) || revision <= 0) {
+    throw new Error('client_revision tidak ditemukan pada web.whatsapp.com/sw.js');
+  }
+
+  return [2, 3000, revision];
+}
+
 async function openSocket(
   session,
   phoneNumber,
@@ -713,8 +742,19 @@ async function openSocket(
    * Tidak menggunakan fetchLatestWaWebVersion().
    */
 
+  // Resolve revision langsung dari WhatsApp setiap kali socket baru dibuat.
+  // Jangan fallback diam-diam ke versi internal Baileys karena versi itu
+  // dapat ditolak WhatsApp dengan status 405.
+  const waVersion = await resolveWhatsAppWebVersion();
+
+  logger.info(
+    { waVersion: waVersion.join('.') },
+    'Using live WhatsApp Web version'
+  );
+
   const socket =
     makeWASocket({
+      version: waVersion,
       auth: authState,
 
       logger,
@@ -914,6 +954,11 @@ async function openSocket(
           DisconnectReason.forbidden,
           DisconnectReason.multideviceMismatch
         ].includes(statusCode);
+
+        if (statusCode === 405) {
+          session.message =
+            'WhatsApp menolak versi klien (405). Backend harus memakai versi WhatsApp Web terbaru; periksa Railway Logs untuk baris Using live WhatsApp Web version.';
+        }
 
         if (
           !permanent &&
