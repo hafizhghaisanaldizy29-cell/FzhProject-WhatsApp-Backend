@@ -48,6 +48,12 @@ const BOT_TEMP_ROOT = path.join(BOT_ROOT, 'tmp');
 const MAX_BOT_ZIP_BYTES =
   Number(process.env.MAX_BOT_ZIP_MB || 50) * 1024 * 1024;
 
+// WhatsApp needs a short moment to finish opening its WebSocket
+// before requestPairingCode() is called. Railway can override this.
+const PAIRING_CODE_DELAY_MS = Math.max(3000, Math.min(10000,
+  Number(process.env.PAIRING_CODE_DELAY_MS || 5000)
+));
+
 const SERVICE_ACCOUNT_JSON =
   process.env.FIREBASE_SERVICE_ACCOUNT_JSON ||
   process.env.FIREBASE_SERVICE_ACCOUNT ||
@@ -461,6 +467,7 @@ function createSession(uid) {
       'Belum ada sesi WhatsApp.',
 
     pairingRequested: false,
+    pairingRequestTimer: null,
 
     starting: false,
 
@@ -491,6 +498,100 @@ function isCurrent(session, generation, socket) {
     session.generation === generation &&
     session.socket === socket
   );
+}
+
+/*
+ * Avoid requesting the pairing code immediately when the socket first
+ * reports `connecting`. At that point the WebSocket may not be ready yet,
+ * which commonly causes Baileys to throw `Connection Closed` (428).
+ * Wait for the connecting/QR event to settle, then request exactly once.
+ */
+function schedulePairingCodeRequest(
+  session,
+  socket,
+  generation,
+  phoneNumber,
+  resetPendingTimer = false
+) {
+  if (session.pairingRequestTimer) {
+    if (!resetPendingTimer) return;
+    clearTimeout(session.pairingRequestTimer);
+    session.pairingRequestTimer = null;
+  }
+
+  if (
+    session.pairingRequested ||
+    session.pairingCode ||
+    socket.authState.creds.registered
+  ) {
+    return;
+  }
+
+  session.message =
+    'Koneksi WhatsApp sedang disiapkan. Menunggu koneksi stabil…';
+
+  session.pairingRequestTimer = setTimeout(async () => {
+    session.pairingRequestTimer = null;
+
+    if (
+      !isCurrent(session, generation, socket) ||
+      socket.authState.creds.registered ||
+      session.state === 'disconnected'
+    ) {
+      return;
+    }
+
+    session.pairingRequested = true;
+
+    try {
+      const code = await socket.requestPairingCode(phoneNumber);
+
+      if (!isCurrent(session, generation, socket)) {
+        return;
+      }
+
+      session.pairingCode = String(code);
+      session.state = 'pairing';
+      session.message =
+        'Kode pairing diterima. Masukkan kode pada menu Perangkat Tertaut WhatsApp.';
+
+      logger.info(
+        { uid: session.uid, phoneLast4: phoneNumber.slice(-4) },
+        'WhatsApp pairing code generated'
+      );
+    } catch (error) {
+      if (!isCurrent(session, generation, socket)) {
+        return;
+      }
+
+      const statusCode =
+        error?.output?.statusCode ??
+        error?.statusCode ??
+        'unknown';
+      const detail =
+        error?.message ||
+        error?.output?.payload?.message ||
+        'Kesalahan tidak diketahui';
+
+      session.pairingRequested = false;
+      session.message =
+        `WhatsApp belum siap memberikan kode (status ${statusCode}). ${detail}`;
+
+      logger.warn(
+        { uid: session.uid, statusCode, detail },
+        'WhatsApp pairing code request failed'
+      );
+
+      // Keep the socket lifecycle handler in control. If WhatsApp has
+      // actually closed the connection, connection.update will reconnect it.
+      if (/connection closed/i.test(detail) || statusCode === 428) {
+        session.state = 'connecting';
+        return;
+      }
+
+      session.state = 'disconnected';
+    }
+  }, PAIRING_CODE_DELAY_MS);
 }
 
 /*
@@ -584,6 +685,12 @@ async function openSocket(
   const generation =
     ++session.generation;
 
+  if (session.pairingRequestTimer) {
+    clearTimeout(session.pairingRequestTimer);
+    session.pairingRequestTimer = null;
+  }
+  session.pairingRequested = false;
+
   session.authState =
     authState;
 
@@ -643,57 +750,21 @@ async function openSocket(
       }
 
       /*
-       * Pairing code.
+       * Pairing code: delay the request until the WebSocket is ready.
        */
-
       if (
         (connection === 'connecting' || qr) &&
-        !socket.authState.creds.registered &&
-        !session.pairingRequested
+        !socket.authState.creds.registered
       ) {
-        session.pairingRequested =
-          true;
-
-        try {
-          const code =
-            await socket.requestPairingCode(
-              phoneNumber
-            );
-
-          if (
-            !isCurrent(
-              session,
-              generation,
-              socket
-            )
-          ) {
-            return;
-          }
-
-          session.pairingCode =
-            String(code);
-
-          session.state =
-            'pairing';
-
-          session.message =
-            'Kode pairing diterima dari WhatsApp. Masukkan kode pada Perangkat Tertaut.';
-        } catch (error) {
-          session.state =
-            'disconnected';
-
-          session.message =
-            `Gagal membuat pairing code: ${
-              error?.message ||
-              'kesalahan tidak diketahui'
-            }`;
-
-          session.pairingCode =
-            null;
-
-          session.socket =
-            null;
-        }
+        // A QR event is the stronger readiness signal. When it arrives,
+        // restart the delay so we do not request from an early connecting event.
+        schedulePairingCodeRequest(
+          session,
+          socket,
+          generation,
+          phoneNumber,
+          Boolean(qr)
+        );
       }
 
       /*
@@ -768,6 +839,11 @@ async function openSocket(
 
         const error =
           lastDisconnect?.error;
+
+        if (session.pairingRequestTimer) {
+          clearTimeout(session.pairingRequestTimer);
+          session.pairingRequestTimer = null;
+        }
 
         const statusCode =
           error?.output?.statusCode ??
@@ -915,6 +991,11 @@ async function startPairing(
   session.pairingCode =
     null;
 
+  if (session.pairingRequestTimer) {
+    clearTimeout(session.pairingRequestTimer);
+    session.pairingRequestTimer = null;
+  }
+
   session.phone =
     phoneNumber;
 
@@ -1005,6 +1086,10 @@ async function startPairing(
               clearInterval(timer);
 
               const staleSocket = session.socket;
+              if (session.pairingRequestTimer) {
+                clearTimeout(session.pairingRequestTimer);
+                session.pairingRequestTimer = null;
+              }
               session.generation += 1;
               session.socket = null;
               session.pairingCode = null;
@@ -1083,6 +1168,11 @@ async function disconnectSession(
 
   session.reconnectTimer =
     null;
+
+  if (session.pairingRequestTimer) {
+    clearTimeout(session.pairingRequestTimer);
+    session.pairingRequestTimer = null;
+  }
 
   const socket =
     session.socket;
