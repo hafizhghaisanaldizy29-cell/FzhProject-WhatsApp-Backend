@@ -86,7 +86,7 @@ const app = express();
 
 app.disable('x-powered-by');
 
-app.use(express.json({ limit: '10kb' }));
+app.use(express.json({ limit: '18mb' }));
 
 /*
  * ZIP upload dikirim sebagai application/zip.
@@ -572,6 +572,8 @@ function extractIncomingText(message) {
   for (let i = 0; i < 8 && content; i += 1) {
     const next =
       content.ephemeralMessage?.message ||
+      content.audioStickerMessage?.message ||
+      content.soundStickerMessage?.message ||
       content.viewOnceMessage?.message ||
       content.viewOnceMessageV2?.message ||
       content.viewOnceMessageV2Extension?.message ||
@@ -2149,6 +2151,102 @@ app.post(
   userAuth,
   sendTypeHandler
 );
+
+/*
+|--------------------------------------------------------------------------
+| SAFE WHATSAPP MESSAGE API
+|--------------------------------------------------------------------------
+|
+| Mendukung pesan teks dan media umum melalui Firebase-authenticated API.
+| Tidak menerima URL eksternal, command, atau payload yang dieksekusi.
+| Data media dikirim sebagai base64 dan dibatasi 12 MB.
+*/
+
+const MAX_OUTGOING_MEDIA_BYTES = 12 * 1024 * 1024;
+const OUTGOING_MEDIA_TYPES = new Set([
+  'image', 'video', 'audio', 'document', 'sticker'
+]);
+
+function decodeBase64Media(value) {
+  const encoded = String(value || '').replace(/^data:[^,]+,/, '').trim();
+  if (!encoded || encoded.length > Math.ceil(MAX_OUTGOING_MEDIA_BYTES * 4 / 3) + 16) {
+    throw new Error('Data media kosong atau melebihi batas 12 MB.');
+  }
+  if (!/^[A-Za-z0-9+/]*={0,2}$/.test(encoded) || encoded.length % 4 === 1) {
+    throw new Error('Format base64 media tidak valid.');
+  }
+  const buffer = Buffer.from(encoded, 'base64');
+  if (!buffer.length || buffer.length > MAX_OUTGOING_MEDIA_BYTES) {
+    throw new Error('Ukuran media harus antara 1 byte dan 12 MB.');
+  }
+  return buffer;
+}
+
+app.post('/api/whatsapp/send-message', userAuth, async (req, res) => {
+  const targetNumber = normalizePhone(req.body?.targetNumber || req.body?.target || req.body?.number);
+  const type = String(req.body?.type || 'text').toLowerCase();
+  const caption = String(req.body?.caption || req.body?.text || '').trim().slice(0, 4000);
+
+  if (!isValidPhone(targetNumber)) {
+    return res.status(400).json({ error: 'Nomor tujuan harus 10–15 digit dan memakai kode negara.' });
+  }
+  if (!['text', ...OUTGOING_MEDIA_TYPES].includes(type)) {
+    return res.status(400).json({ error: 'Tipe pesan tidak didukung oleh endpoint ini.' });
+  }
+  if (type === 'text' && !caption) {
+    return res.status(400).json({ error: 'Isi pesan teks wajib diisi.' });
+  }
+
+  const session = sessions.get(req.user.uid);
+  if (!session || session.state !== 'connected' || !session.socket) {
+    return res.status(409).json({ error: 'WhatsApp pengirim belum CONNECTED.' });
+  }
+  if (Date.now() - session.lastSendAt < 8000) {
+    return res.status(429).json({ error: 'Tunggu 8 detik sebelum mengirim pesan berikutnya.' });
+  }
+
+  try {
+    const jid = `${targetNumber}@s.whatsapp.net`;
+    let content;
+
+    if (type === 'text') {
+      content = { text: caption };
+    } else {
+      const buffer = decodeBase64Media(req.body?.data || req.body?.base64);
+      const mimetype = String(req.body?.mimetype || '').toLowerCase().trim();
+      const filename = String(req.body?.filename || 'file').replace(/[\\/\0-\x1f]/g, '_').slice(0, 120);
+      const allowedMime = {
+        image: /^image\/(jpeg|png|webp|gif)$/,
+        video: /^video\/(mp4|3gpp|quicktime)$/,
+        audio: /^audio\/(mpeg|mp4|ogg|wav|aac|amr|3gpp|webm)$/,
+        document: /^(application\/(pdf|zip|msword|vnd\.openxmlformats-officedocument\.(wordprocessingml\.document|spreadsheetml\.sheet|presentationml\.presentation))|text\/plain)$/,
+        sticker: /^image\/webp$/
+      };
+      if (!allowedMime[type].test(mimetype)) {
+        return res.status(415).json({ error: `MIME type tidak sesuai untuk pesan ${type}.` });
+      }
+
+      if (type === 'image') content = { image: buffer, mimetype, caption };
+      if (type === 'video') content = { video: buffer, mimetype, caption };
+      if (type === 'audio') content = { audio: buffer, mimetype, ptt: req.body?.ptt === true };
+      if (type === 'document') content = { document: buffer, mimetype, fileName: filename, caption };
+      if (type === 'sticker') content = { sticker: buffer };
+    }
+
+    session.lastSendAt = Date.now();
+    const result = await session.socket.sendMessage(jid, content);
+    return res.json({
+      ok: true,
+      type,
+      target: targetNumber,
+      messageId: result?.key?.id || null,
+      message: `Pesan ${type} berhasil dikirim.`
+    });
+  } catch (error) {
+    logger.error({ err: error, uid: req.user.uid }, 'WhatsApp send-message failed');
+    return res.status(400).json({ error: error?.message || 'Gagal mengirim pesan WhatsApp.' });
+  }
+});
 
 /*
 |--------------------------------------------------------------------------
