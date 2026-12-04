@@ -2043,6 +2043,10 @@ const sendTypeHandler =
       SAFE_TEST_TYPES[
         bugType
       ];
+    const messageText =
+      typeof req.body?.messageText === 'string'
+        ? req.body.messageText.trim()
+        : '';
 
     if (
       !isValidPhone(
@@ -2062,19 +2066,10 @@ const sendTypeHandler =
       });
     }
 
-    const messageText =
-      typeof req.body?.messageText === 'string'
-        ? req.body.messageText.trim()
-        : '';
-
-    if (
-      !messageText ||
-      messageText.length > 1000 ||
-      /[\u0000-\u0008\u000B\u000C\u000E-\u001F]/.test(messageText)
-    ) {
+    if (!messageText || messageText.length > 4000) {
       return res.status(400).json({
         error:
-          'messageText wajib berupa teks biasa 1–1000 karakter.'
+          'messageText wajib berupa teks 1–4.000 karakter dari hasil return function.'
       });
     }
 
@@ -2113,8 +2108,6 @@ const sendTypeHandler =
       const jid =
         `${targetNumber}@s.whatsapp.net`;
 
-      // Kirim hanya teks biasa yang telah disiapkan frontend dari return string.
-      // Backend tidak pernah mengeksekusi JavaScript dari Function Editor.
       const result =
         await session.socket.sendMessage(
           jid,
@@ -2126,7 +2119,7 @@ const sendTypeHandler =
       return res.json({
         ok: true,
         message:
-          `Pesan function untuk tipe ${label} berhasil dikirim.`,
+          `Pesan hasil function ${label} berhasil dikirim.`,
         messageId:
           result?.key?.id ||
           null,
