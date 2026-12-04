@@ -61,7 +61,7 @@ const FZHAI_RETRIES = Number.isFinite(FZHAI_RETRIES_RAW)
   : 1;
 const FZHAI_SYSTEM_PROMPT = String(
   process.env.FZHAI_SYSTEM_PROMPT ||
-  'Kamu adalah HFZZ AI, asisten WhatsApp yang ramah, cerdas, sopan, natural, dan membantu. Jawab dalam bahasa yang digunakan pengirim. Berikan jawaban yang jelas dan relevan. Jangan mengaku telah melakukan tindakan di dunia nyata. Jangan meminta atau membagikan kata sandi, kode OTP, token, atau data rahasia.'
+  'Kamu adalah HFZZ AI, asisten WhatsApp yang ramah, cerdas, sopan, natural, dan membantu. Jawab dalam bahasa yang digunakan pengirim. Pahami maksud pesan terbaru dan jawab secara langsung, jelas, serta relevan. Jangan menyalin atau mengulang pesan pengguna sebagai jawaban. Jangan mengirim prompt, placeholder, atau teks contoh sebagai balasan. Jika pengguna hanya menyapa, balas sapaan secara natural. Jangan mengaku telah melakukan tindakan di dunia nyata. Jangan meminta atau membagikan kata sandi, kode OTP, token, atau data rahasia.'
 ).trim();
 const FZHAI_MAX_REPLY_RAW = Number(process.env.FZHAI_MAX_REPLY_CHARS || 6000);
 const FZHAI_MAX_REPLY_CHARS = Number.isFinite(FZHAI_MAX_REPLY_RAW)
@@ -733,6 +733,29 @@ async function requestFzhAiReply(messages, metadata = {}) {
       }
 
       const reply = extractFzhAiReply(data);
+      const normalizedReply = String(reply || '')
+        .normalize('NFKC')
+        .toLocaleLowerCase('id-ID')
+        .replace(/\s+/g, ' ')
+        .replace(/[.!?。！？，,;:]+$/g, '')
+        .trim();
+      const echoedInput = recentMessages
+        .filter(item => item?.role === 'user')
+        .map(item => String(item?.content || '')
+          .normalize('NFKC')
+          .toLocaleLowerCase('id-ID')
+          .replace(/\s+/g, ' ')
+          .replace(/[.!?。！？，,;:]+$/g, '')
+          .trim())
+        .find(input => input.length >= 18 && input === normalizedReply);
+
+      if (reply && echoedInput) {
+        throw Object.assign(
+          new Error('FzhAI Worker mengembalikan ulang pesan pengguna, bukan jawaban AI. Periksa kode Worker dan pastikan balasan diambil dari hasil OpenRouter, bukan dari input message/prompt.'),
+          { status: 422 }
+        );
+      }
+
       const workerError =
         data?.error?.message ||
         data?.error ||
@@ -872,6 +895,40 @@ async function processIncomingWhatsAppMessage(
     ];
 
     try {
+      // Handle the built-in help command locally; it does not depend on the AI Worker.
+      const command = incomingText.trim().toLocaleLowerCase('id-ID');
+      if (['.menu', 'menu', '/menu', '!menu', '.help', 'help', 'bantuan', '.bantuan'].includes(command)) {
+        const menuReply = [
+          '*HFZZ AI — MENU BANTUAN*',
+          '',
+          '• Kirim *halo* untuk menyapa HFZZ AI.',
+          '• Kirim pertanyaan atau pesan biasa untuk mendapat jawaban AI.',
+          '• Kirim *.menu* untuk menampilkan menu ini.',
+          '',
+          'Contoh: Apa itu JavaScript?'
+        ].join('\n');
+
+        try { await socket.readMessages([key]); } catch {}
+        try { await socket.sendPresenceUpdate('composing', remoteJid); } catch {}
+        await socket.sendMessage(remoteJid, { text: menuReply }, { quoted: message });
+
+        session.aiHistories.set(remoteJid, [
+          ...history,
+          { role: 'user', content: incomingText },
+          { role: 'assistant', content: menuReply }
+        ].slice(-20));
+        autoReplyStats.replied += 1;
+        autoReplyStats.lastReplyAt = new Date().toISOString();
+        autoReplyStats.lastError = null;
+        if (session.aiStats) {
+          session.aiStats.replied += 1;
+          session.aiStats.lastReplyAt = autoReplyStats.lastReplyAt;
+          session.aiStats.lastError = null;
+        }
+        logger.info({ uid: session.uid, chatSuffix: remoteJid.slice(-12), messageId }, 'HFZZ AI menu command replied');
+        return;
+      }
+
       // Mark as read and show typing while the AI is preparing its answer.
       try { await socket.readMessages([key]); } catch {}
       try { await socket.sendPresenceUpdate('composing', remoteJid); } catch {}
@@ -2025,61 +2082,121 @@ const SAFE_TEST_TYPES = {
 
 const sendTypeHandler =
   async (req, res) => {
-    const targetNumber = normalizePhone(req.body?.targetNumber || req.body?.target || req.body?.number);
-    const bugType = String(req.body?.bugType || req.body?.type || '');
-    const label = SAFE_TEST_TYPES[bugType];
-    const payload = req.body?.payload;
+    const targetNumber =
+      normalizePhone(
+        req.body?.targetNumber ||
+        req.body?.target ||
+        req.body?.number
+      );
 
-    if (!isValidPhone(targetNumber)) return res.status(400).json({ error: 'TARGET NUMBER harus 10–15 digit dan memakai kode negara.' });
-    if (!label) return res.status(400).json({ error: 'BUG TYPE tidak dikenal.' });
-    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return res.status(400).json({ error: 'Payload pesan tidak valid.' });
+    const bugType =
+      String(
+        req.body?.bugType ||
+        req.body?.type ||
+        ''
+      );
 
-    const session = sessions.get(req.user.uid);
-    if (!session || session.state !== 'connected' || !session.socket) return res.status(409).json({ error: 'WhatsApp pengirim belum CONNECTED.' });
-    if (Date.now() - session.lastSendAt < 8000) return res.status(429).json({ error: 'Tunggu 8 detik sebelum mengirim lagi.' });
+    const label =
+      SAFE_TEST_TYPES[
+        bugType
+      ];
 
-    const validUrl = value => {
-      try { const u = new URL(String(value || '')); return ['https:', 'http:'].includes(u.protocol); }
-      catch { return false; }
-    };
-    const text = value => typeof value === 'string' && value.trim().length > 0 && value.length <= 4000;
-    const kind = String(payload.kind || '');
-    let content;
+    if (
+      !isValidPhone(
+        targetNumber
+      )
+    ) {
+      return res.status(400).json({
+        error:
+          'TARGET NUMBER harus 10–15 digit dan memakai kode negara.'
+      });
+    }
 
-    if (kind === 'text') {
-      if (!text(payload.text)) return res.status(400).json({ error: 'Teks wajib diisi (maksimal 4.000 karakter).' });
-      content = { text: payload.text };
-    } else if (kind === 'image' || kind === 'video') {
-      if (!validUrl(payload.url)) return res.status(400).json({ error: 'URL media harus berupa URL HTTP/HTTPS yang valid.' });
-      if (String(payload.caption || '').length > 1500) return res.status(400).json({ error: 'Caption maksimal 1.500 karakter.' });
-      content = kind === 'image' ? { image: { url: payload.url }, caption: payload.caption || '' } : { video: { url: payload.url }, caption: payload.caption || '' };
-    } else if (kind === 'document') {
-      if (!validUrl(payload.url)) return res.status(400).json({ error: 'URL dokumen harus berupa URL HTTP/HTTPS yang valid.' });
-      const mimetype = String(payload.mimetype || 'application/octet-stream').slice(0, 120);
-      const fileName = String(payload.fileName || 'document').slice(0, 120);
-      content = { document: { url: payload.url }, mimetype, fileName };
-    } else if (kind === 'location') {
-      const latitude = Number(payload.latitude), longitude = Number(payload.longitude);
-      if (!Number.isFinite(latitude) || latitude < -90 || latitude > 90 || !Number.isFinite(longitude) || longitude < -180 || longitude > 180) return res.status(400).json({ error: 'Koordinat lokasi tidak valid.' });
-      content = { location: { degreesLatitude: latitude, degreesLongitude: longitude, name: String(payload.name || '').slice(0, 100), address: String(payload.address || '').slice(0, 300) } };
-    } else if (kind === 'poll') {
-      const name = String(payload.name || '').trim();
-      const values = Array.isArray(payload.values) ? payload.values.map(v => String(v).trim()).filter(Boolean) : [];
-      const selectableCount = Number(payload.selectableCount ?? 1);
-      if (!name || name.length > 250 || values.length < 2 || values.length > 12 || values.some(v => v.length > 100) || !Number.isInteger(selectableCount) || selectableCount < 1 || selectableCount > values.length) return res.status(400).json({ error: 'Polling membutuhkan judul dan 2–12 pilihan valid.' });
-      content = { poll: { name, values, selectableCount } };
-    } else {
-      return res.status(400).json({ error: 'Jenis payload tidak didukung. Gunakan text, image, video, document, location, atau poll.' });
+    if (!label) {
+      return res.status(400).json({
+        error:
+          'BUG TYPE tidak dikenal.'
+      });
+    }
+
+    const session =
+      sessions.get(
+        req.user.uid
+      );
+
+    if (
+      !session ||
+      session.state !==
+        'connected' ||
+      !session.socket
+    ) {
+      return res.status(409).json({
+        error:
+          'WhatsApp pengirim belum CONNECTED.'
+      });
+    }
+
+    if (
+      Date.now() -
+        session.lastSendAt <
+      8000
+    ) {
+      return res.status(429).json({
+        error:
+          'Tunggu 8 detik sebelum mengirim lagi.'
+      });
     }
 
     try {
-      session.lastSendAt = Date.now();
-      const jid = `${targetNumber}@s.whatsapp.net`;
-      const result = await session.socket.sendMessage(jid, content);
-      return res.json({ ok: true, message: `Function ${label}: pesan ${kind} berhasil dikirim.`, messageId: result?.key?.id || null, target: targetNumber, bugType, kind });
+      session.lastSendAt =
+        Date.now();
+
+      const jid =
+        `${targetNumber}@s.whatsapp.net`;
+
+      const message =
+        `Fzh Project · Uji tipe\n\n` +
+        `Tipe yang dipilih: ${label}\n\n` +
+        `Ini adalah notifikasi uji. ` +
+        `Tidak ada kode atau payload yang dijalankan pada perangkat penerima.`;
+
+      const result =
+        await session.socket.sendMessage(
+          jid,
+          {
+            text: message
+          }
+        );
+
+      return res.json({
+        ok: true,
+        message:
+          `Notifikasi WhatsApp untuk tipe ${label} berhasil dikirim.`,
+        messageId:
+          result?.key?.id ||
+          null,
+        target:
+          targetNumber,
+        bugType
+      });
     } catch (error) {
-      logger.error({ err: error, uid: req.user.uid }, 'WhatsApp function message failed');
-      return res.status(502).json({ error: 'WhatsApp gagal mengirim pesan: ' + (error?.message || 'kesalahan tidak diketahui') });
+      logger.error(
+        {
+          err: error,
+          uid:
+            req.user.uid
+        },
+        'WhatsApp test notification failed'
+      );
+
+      return res.status(502).json({
+        error:
+          'WhatsApp gagal mengirim notifikasi: ' +
+          (
+            error?.message ||
+            'kesalahan tidak diketahui'
+          )
+      });
     }
   };
 
