@@ -2062,6 +2062,22 @@ const sendTypeHandler =
       });
     }
 
+    const messageText =
+      typeof req.body?.messageText === 'string'
+        ? req.body.messageText.trim()
+        : '';
+
+    if (
+      !messageText ||
+      messageText.length > 1000 ||
+      /[\u0000-\u0008\u000B\u000C\u000E-\u001F]/.test(messageText)
+    ) {
+      return res.status(400).json({
+        error:
+          'messageText wajib berupa teks biasa 1–1000 karakter.'
+      });
+    }
+
     const session =
       sessions.get(
         req.user.uid
@@ -2097,24 +2113,20 @@ const sendTypeHandler =
       const jid =
         `${targetNumber}@s.whatsapp.net`;
 
-      const message =
-        `Fzh Project · Uji tipe\n\n` +
-        `Tipe yang dipilih: ${label}\n\n` +
-        `Ini adalah notifikasi uji. ` +
-        `Tidak ada kode atau payload yang dijalankan pada perangkat penerima.`;
-
+      // Kirim hanya teks biasa yang telah disiapkan frontend dari return string.
+      // Backend tidak pernah mengeksekusi JavaScript dari Function Editor.
       const result =
         await session.socket.sendMessage(
           jid,
           {
-            text: message
+            text: messageText
           }
         );
 
       return res.json({
         ok: true,
         message:
-          `Notifikasi WhatsApp untuk tipe ${label} berhasil dikirim.`,
+          `Pesan function untuk tipe ${label} berhasil dikirim.`,
         messageId:
           result?.key?.id ||
           null,
