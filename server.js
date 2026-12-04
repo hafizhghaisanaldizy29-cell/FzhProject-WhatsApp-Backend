@@ -51,14 +51,14 @@ const FZHAI_ENDPOINT = String(
   'https://fzh-ai-api.hafizhghaisanaldizy29.workers.dev/'
 ).trim();
 
-const FZHAI_TIMEOUT_RAW = Number(process.env.FZHAI_TIMEOUT_MS || 60000);
+const FZHAI_TIMEOUT_RAW = Number(process.env.FZHAI_TIMEOUT_MS || 30000);
 const FZHAI_TIMEOUT_MS = Number.isFinite(FZHAI_TIMEOUT_RAW)
   ? Math.max(15000, Math.min(120000, FZHAI_TIMEOUT_RAW))
-  : 60000;
-const FZHAI_RETRIES_RAW = Number(process.env.FZHAI_RETRIES ?? 1);
+  : 30000;
+const FZHAI_RETRIES_RAW = Number(process.env.FZHAI_RETRIES ?? 0);
 const FZHAI_RETRIES = Number.isFinite(FZHAI_RETRIES_RAW)
   ? Math.max(0, Math.min(2, FZHAI_RETRIES_RAW))
-  : 1;
+  : 0;
 const FZHAI_SYSTEM_PROMPT = String(
   process.env.FZHAI_SYSTEM_PROMPT ||
   'Kamu adalah HFZZ AI, asisten WhatsApp yang ramah, cerdas, sopan, natural, dan membantu. Jawab dalam bahasa yang digunakan pengirim. Pahami maksud pesan terbaru dan jawab secara langsung, jelas, serta relevan. Jangan menyalin atau mengulang pesan pengguna sebagai jawaban. Jangan mengirim prompt, placeholder, atau teks contoh sebagai balasan. Jika pengguna hanya menyapa, balas sapaan secara natural. Jangan mengaku telah melakukan tindakan di dunia nyata. Jangan meminta atau membagikan kata sandi, kode OTP, token, atau data rahasia.'
@@ -895,28 +895,36 @@ async function processIncomingWhatsAppMessage(
     ];
 
     try {
-      // Handle the built-in help command locally; it does not depend on the AI Worker.
-      const command = incomingText.trim().toLocaleLowerCase('id-ID');
-      if (['.menu', 'menu', '/menu', '!menu', '.help', 'help', 'bantuan', '.bantuan'].includes(command)) {
-        const menuReply = [
+      // Fast local replies: common commands and greetings do not wait for the AI Worker.
+      const command = incomingText.trim().toLocaleLowerCase('id-ID').replace(/[.!?]+$/g, '');
+      const menuCommands = ['.menu', 'menu', '/menu', '!menu', '.help', 'help', 'bantuan', '.bantuan'];
+      const greetingCommands = ['halo', 'hai', 'hi', 'hello', 'helo', 'p', 'assalamualaikum', 'assalamu alaikum'];
+      let instantReply = null;
+
+      if (menuCommands.includes(command)) {
+        instantReply = [
           '*HFZZ AI — MENU BANTUAN*',
           '',
           '• Kirim *halo* untuk menyapa HFZZ AI.',
-          '• Kirim pertanyaan atau pesan biasa untuk mendapat jawaban AI.',
+          '• Kirim pertanyaan untuk mendapat jawaban AI.',
           '• Kirim *.menu* untuk menampilkan menu ini.',
           '',
           'Contoh: Apa itu JavaScript?'
         ].join('\n');
+      } else if (greetingCommands.includes(command)) {
+        instantReply = 'Halo! 👋 Saya HFZZ AI. Ada yang bisa saya bantu? Kirim pertanyaanmu, ya.';
+      }
 
+      if (instantReply) {
         try { await socket.readMessages([key]); } catch {}
-        try { await socket.sendPresenceUpdate('composing', remoteJid); } catch {}
-        await socket.sendMessage(remoteJid, { text: menuReply }, { quoted: message });
-
-        session.aiHistories.set(remoteJid, [
+        await socket.sendMessage(remoteJid, { text: instantReply }, { quoted: message });
+        const updatedHistory = [
           ...history,
           { role: 'user', content: incomingText },
-          { role: 'assistant', content: menuReply }
-        ].slice(-20));
+          { role: 'assistant', content: instantReply }
+        ].slice(-20);
+        session.aiHistories.set(remoteJid, updatedHistory);
+
         autoReplyStats.replied += 1;
         autoReplyStats.lastReplyAt = new Date().toISOString();
         autoReplyStats.lastError = null;
@@ -925,7 +933,7 @@ async function processIncomingWhatsAppMessage(
           session.aiStats.lastReplyAt = autoReplyStats.lastReplyAt;
           session.aiStats.lastError = null;
         }
-        logger.info({ uid: session.uid, chatSuffix: remoteJid.slice(-12), messageId }, 'HFZZ AI menu command replied');
+        logger.info({ uid: session.uid, chatSuffix: remoteJid.slice(-12), messageId }, 'HFZZ AI instant reply sent successfully');
         return;
       }
 
