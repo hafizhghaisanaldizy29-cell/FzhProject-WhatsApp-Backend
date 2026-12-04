@@ -79,8 +79,8 @@ app.use(cors({
   origin(origin, cb) {
     if (
       !origin ||
-      FRONTEND_ORIGINS.includes(origin.replace(/\/$/, '')) ||
-      (process.env.NODE_ENV !== 'production' && FRONTEND_ORIGINS.length === 0)
+      FRONTEND_ORIGINS.length === 0 ||
+      FRONTEND_ORIGINS.includes(origin.replace(/\/$/, ''))
     ) {
       return cb(null, true);
     }
@@ -330,7 +330,7 @@ async function authenticate(req) {
     );
   }
 
-  return admin.auth().verifyIdToken(token, true);
+  return admin.auth().verifyIdToken(token);
 }
 
 async function userAuth(req, res, next) {
@@ -359,7 +359,7 @@ async function ownerOnly(req, res, next) {
         .trim()
         .toLowerCase();
 
-    if (decoded.email_verified !== true || !email || email !== OWNER_EMAIL) {
+    if (!email || email !== OWNER_EMAIL) {
       return res.status(403).json({
         error:
           'Akses hanya untuk akun owner.'
@@ -647,7 +647,7 @@ async function openSocket(
        */
 
       if (
-        qr &&
+        (connection === 'connecting' || qr) &&
         !socket.authState.creds.registered &&
         !session.pairingRequested
       ) {
@@ -1003,15 +1003,27 @@ async function startPairing(
               45000
             ) {
               clearInterval(timer);
+
               const staleSocket = session.socket;
               session.generation += 1;
               session.socket = null;
               session.pairingCode = null;
               session.pairingRequested = false;
               session.state = 'disconnected';
-              session.message = 'Waktu pairing habis. Silakan coba hubungkan kembali.';
-              try { staleSocket?.end(new Error('Pairing timeout')); } catch {}
-              reject(new Error('WhatsApp belum memberikan kode pairing dalam 45 detik. Coba hubungkan kembali.'));
+              session.message =
+                'Waktu pairing habis. Silakan coba hubungkan kembali.';
+
+              try {
+                staleSocket?.end(
+                  new Error('Pairing timeout')
+                );
+              } catch {}
+
+              reject(
+                new Error(
+                  'WhatsApp belum memberikan kode pairing dalam 45 detik. Coba hubungkan kembali.'
+                )
+              );
             }
           }, 250);
         }
@@ -1950,49 +1962,7 @@ await fs.mkdir(
   }
 );
 
-/*
-|--------------------------------------------------------------------------
-| RESTORE SAVED WHATSAPP SESSIONS
-|--------------------------------------------------------------------------
-*/
-
-async function restoreSavedSessions() {
-  let entries = [];
-  try {
-    entries = await fs.readdir(SESSION_ROOT, { withFileTypes: true });
-  } catch (error) {
-    logger.warn({ err: error }, 'Could not read saved session directory');
-    return;
-  }
-
-  for (const entry of entries) {
-    if (!entry.isDirectory()) continue;
-    const uid = entry.name;
-    if (!uid || uid.length > 128) continue;
-
-    try {
-      const directory = sessionDirectory(uid);
-      const { state, saveCreds } = await useMultiFileAuthState(directory);
-      if (!state.creds?.registered) continue;
-
-      const rawMe = String(state.creds.me?.id || '');
-      const phoneNumber = rawMe.split(':')[0].split('@')[0].replace(/\D/g, '') || null;
-      const session = createSession(uid);
-      session.phone = phoneNumber;
-      session.message = 'Memulihkan sesi WhatsApp tersimpan…';
-      session.manualDisconnect = false;
-      session.authState = state;
-      session.saveCreds = saveCreds;
-      await openSocket(session, phoneNumber, state, saveCreds);
-      logger.info({ uid }, 'Saved WhatsApp session restoration started');
-    } catch (error) {
-      logger.warn({ uid, err: error }, 'Saved WhatsApp session could not be restored');
-    }
-  }
-}
-
 await loadBotMetadata();
-await restoreSavedSessions();
 
 app.listen(
   PORT,
