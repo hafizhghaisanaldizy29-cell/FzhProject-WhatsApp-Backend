@@ -16,6 +16,14 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 const PORT = Number(process.env.PORT || 3000);
 
+// FzhAI Worker memakai kontrak POST { messages: [{ role, content }] }
+// dan mengembalikan { success: true, reply: string }.
+const FZHAI_WORKER_URL = String(
+  process.env.FZHAI_WORKER_URL ||
+  'https://fzh-ai-api.hafizhghaisanaldizy29.workers.dev/'
+).trim();
+const FZHAI_TIMEOUT_MS = Math.max(5000, Math.min(60000, Number(process.env.FZHAI_TIMEOUT_MS || 30000))); 
+
 const OWNER_EMAIL = String(
   process.env.OWNER_EMAIL || ''
 ).trim().toLowerCase();
@@ -279,12 +287,10 @@ async function loadBotMetadata() {
     await saveBotMetadata();
   }
 
-  try {
-    await fs.access(BOT_SOURCE_ROOT);
-    botRuntime.installed = true;
-  } catch {
-    botRuntime.installed = false;
-  }
+  // Mesin HFZZ AI sekarang tertanam langsung di server.js melalui
+  // listener messages.upsert + integrasi FzhAI Worker; tidak membutuhkan
+  // folder source ZIP terpisah agar status instalasi dianggap terpasang.
+  botRuntime.installed = true;
 }
 
 async function saveBotMetadata() {
@@ -481,7 +487,12 @@ function createSession(uid) {
 
     connectedAt: null,
 
-    lastSendAt: 0
+    lastSendAt: 0,
+
+    // Riwayat percakapan AI dipisahkan per kontak WhatsApp.
+    aiHistories: new Map(),
+    aiBusy: new Set(),
+    aiRecentMessageIds: new Set()
   };
 
   sessions.set(
@@ -672,6 +683,92 @@ function scheduleReconnect(
 
 /*
 |--------------------------------------------------------------------------
+| FZHAI WHATSAPP AUTO-REPLY
+|--------------------------------------------------------------------------
+*/
+
+function extractWhatsAppText(message) {
+  const content = message?.message;
+  if (!content) return '';
+
+  const text =
+    content.conversation ||
+    content.extendedTextMessage?.text ||
+    content.imageMessage?.caption ||
+    content.videoMessage?.caption ||
+    content.documentMessage?.caption ||
+    content.buttonsResponseMessage?.selectedDisplayText ||
+    content.listResponseMessage?.title ||
+    content.templateButtonReplyMessage?.selectedDisplayText ||
+    '';
+
+  return String(text).trim().slice(0, 4000);
+}
+
+async function handleIncomingWhatsAppMessage(session, socket, message) {
+  if (!botRuntime.enabled || session.state !== 'connected' || session.socket !== socket) return;
+  if (!message || message.key?.fromMe) return;
+
+  const jid = String(message.key?.remoteJid || '');
+  // Bot hanya membalas chat pribadi, bukan grup, status, broadcast, atau channel.
+  if (!jid.endsWith('@s.whatsapp.net')) return;
+
+  const text = extractWhatsAppText(message);
+  if (!text) return;
+
+  const messageId = String(message.key?.id || '');
+  if (messageId && session.aiRecentMessageIds.has(messageId)) return;
+  if (messageId) {
+    session.aiRecentMessageIds.add(messageId);
+    if (session.aiRecentMessageIds.size > 500) {
+      session.aiRecentMessageIds = new Set(Array.from(session.aiRecentMessageIds).slice(-250));
+    }
+  }
+
+  if (session.aiBusy.has(jid)) {
+    logger.info({ uid: session.uid, jid }, 'Skip incoming message while AI is replying');
+    return;
+  }
+
+  session.aiBusy.add(jid);
+  try {
+    const history = session.aiHistories.get(jid) || [];
+    history.push({ role: 'user', content: text });
+
+    const response = await fetch(FZHAI_WORKER_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ messages: history.slice(-20) }),
+      signal: AbortSignal.timeout(FZHAI_TIMEOUT_MS)
+    });
+
+    let data;
+    try { data = await response.json(); }
+    catch { throw new Error(`FzhAI mengirim respons bukan JSON (HTTP ${response.status}).`); }
+
+    if (!response.ok || data?.success !== true || typeof data?.reply !== 'string' || !data.reply.trim()) {
+      throw new Error(data?.error || `FzhAI gagal memproses pesan (HTTP ${response.status}).`);
+    }
+
+    const reply = data.reply.trim().slice(0, 4000);
+    // Simpan hanya pasangan pesan yang berhasil diproses.
+    history.push({ role: 'assistant', content: reply });
+    session.aiHistories.set(jid, history.slice(-20));
+
+    // Cek ulang status sebelum mengirim, agar tombol nonaktif menghentikan balasan tertunda.
+    if (botRuntime.enabled && session.state === 'connected' && session.socket === socket) {
+      await socket.sendMessage(jid, { text: reply });
+      logger.info({ uid: session.uid, jid }, 'HFZZ AI replied to incoming WhatsApp message');
+    }
+  } catch (error) {
+    logger.error({ err: error, uid: session.uid, jid }, 'HFZZ AI auto-reply failed');
+  } finally {
+    session.aiBusy.delete(jid);
+  }
+}
+
+/*
+|--------------------------------------------------------------------------
 | OPEN SOCKET
 |--------------------------------------------------------------------------
 */
@@ -771,6 +868,19 @@ async function openSocket(
     'creds.update',
     saveCreds
   );
+
+  // Pesan masuk WhatsApp diproses hanya ketika owner mengaktifkan HFZZ AI.
+  socket.ev.on('messages.upsert', async ({ messages, type }) => {
+    if (type !== 'notify' || !Array.isArray(messages)) return;
+
+    for (const message of messages) {
+      try {
+        await handleIncomingWhatsAppMessage(session, socket, message);
+      } catch (error) {
+        logger.error({ err: error, uid: session.uid }, 'Incoming WhatsApp AI handler failed');
+      }
+    }
+  });
 
   socket.ev.on(
     'connection.update',
