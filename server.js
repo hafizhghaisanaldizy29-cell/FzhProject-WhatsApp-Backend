@@ -1638,6 +1638,76 @@ app.post(
 
 /*
 |--------------------------------------------------------------------------
+| SEND NORMAL TEXT MESSAGE
+|--------------------------------------------------------------------------
+| Only sends plain text to one phone number. No files, media,
+| automation payloads, or group messaging are accepted here.
+*/
+app.post(
+  '/api/whatsapp/send-message',
+  userAuth,
+  async (req, res) => {
+    const targetNumber = normalizePhone(
+      req.body?.targetNumber || req.body?.number
+    );
+    const message = String(req.body?.message || '')
+      .replace(/\r\n?/g, '\n')
+      .replace(/\u0000/g, '')
+      .trim();
+
+    if (!isValidPhone(targetNumber)) {
+      return res.status(400).json({
+        error: 'Nomor penerima harus 10–15 digit dan memakai kode negara.'
+      });
+    }
+
+    if (!message || message.length > 1000) {
+      return res.status(400).json({
+        error: 'Pesan wajib diisi dan maksimal 1.000 karakter.'
+      });
+    }
+
+    const session = sessions.get(req.user.uid);
+    if (!session || session.state !== 'connected' || !session.socket) {
+      return res.status(409).json({
+        error: 'WhatsApp pengirim belum CONNECTED.'
+      });
+    }
+
+    if (Date.now() - session.lastSendAt < 8000) {
+      return res.status(429).json({
+        error: 'Tunggu 8 detik sebelum mengirim pesan berikutnya.'
+      });
+    }
+
+    try {
+      session.lastSendAt = Date.now();
+      const jid = `${targetNumber}@s.whatsapp.net`;
+      const result = await session.socket.sendMessage(jid, { text: message });
+      logger.info(
+        { uid: req.user.uid, targetLast4: targetNumber.slice(-4), messageId: result?.key?.id || null },
+        'WhatsApp text message sent'
+      );
+      return res.json({
+        ok: true,
+        message: 'Pesan WhatsApp berhasil dikirim.',
+        target: targetNumber,
+        messageId: result?.key?.id || null
+      });
+    } catch (error) {
+      logger.error(
+        { err: error, uid: req.user.uid, targetLast4: targetNumber.slice(-4) },
+        'WhatsApp text message failed'
+      );
+      return res.status(502).json({
+        error: 'WhatsApp gagal mengirim pesan: ' + (error?.message || 'kesalahan tidak diketahui')
+      });
+    }
+  }
+);
+
+/*
+|--------------------------------------------------------------------------
 | USER DISCONNECT
 |--------------------------------------------------------------------------
 */
