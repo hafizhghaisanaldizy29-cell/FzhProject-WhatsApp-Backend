@@ -51,6 +51,23 @@ const FZHAI_ENDPOINT = String(
   'https://fzh-ai-api.hafizhghaisanaldizy29.workers.dev/'
 ).trim();
 
+const FZHAI_TIMEOUT_RAW = Number(process.env.FZHAI_TIMEOUT_MS || 60000);
+const FZHAI_TIMEOUT_MS = Number.isFinite(FZHAI_TIMEOUT_RAW)
+  ? Math.max(15000, Math.min(120000, FZHAI_TIMEOUT_RAW))
+  : 60000;
+const FZHAI_RETRIES_RAW = Number(process.env.FZHAI_RETRIES ?? 1);
+const FZHAI_RETRIES = Number.isFinite(FZHAI_RETRIES_RAW)
+  ? Math.max(0, Math.min(2, FZHAI_RETRIES_RAW))
+  : 1;
+const FZHAI_SYSTEM_PROMPT = String(
+  process.env.FZHAI_SYSTEM_PROMPT ||
+  'Kamu adalah HFZZ AI, asisten WhatsApp yang ramah, cerdas, sopan, natural, dan membantu. Jawab dalam bahasa yang digunakan pengirim. Berikan jawaban yang jelas dan relevan. Jangan mengaku telah melakukan tindakan di dunia nyata. Jangan meminta atau membagikan kata sandi, kode OTP, token, atau data rahasia.'
+).trim();
+const FZHAI_MAX_REPLY_RAW = Number(process.env.FZHAI_MAX_REPLY_CHARS || 6000);
+const FZHAI_MAX_REPLY_CHARS = Number.isFinite(FZHAI_MAX_REPLY_RAW)
+  ? Math.max(1000, Math.min(12000, FZHAI_MAX_REPLY_RAW))
+  : 6000;
+
 const MAX_BOT_ZIP_BYTES =
   Number(process.env.MAX_BOT_ZIP_MB || 50) * 1024 * 1024;
 
@@ -181,6 +198,36 @@ const botRuntime = {
   sourceHash: null
 };
 
+const autoReplyStats = {
+  received: 0,
+  replied: 0,
+  failed: 0,
+  ignored: 0,
+  lastInboundAt: null,
+  lastReplyAt: null,
+  lastErrorAt: null,
+  lastError: null,
+  lastWorkerHttpStatus: null
+};
+
+function publicAutoReplyDiagnostics() {
+  let workerOrigin = null;
+  try {
+    workerOrigin = new URL(FZHAI_ENDPOINT).origin;
+  } catch {}
+
+  return {
+    enabled: botRuntime.enabled,
+    installed: true,
+    engine: 'built-in',
+    workerConfigured: Boolean(workerOrigin),
+    workerOrigin,
+    timeoutMs: FZHAI_TIMEOUT_MS,
+    retries: FZHAI_RETRIES,
+    ...autoReplyStats
+  };
+}
+
 /*
 |--------------------------------------------------------------------------
 | UTILITIES
@@ -243,7 +290,8 @@ function publicSession(session) {
     phone: session.phone,
     message: session.message,
     connectedAt: session.connectedAt,
-    reconnectAttempts: session.reconnectAttempts
+    reconnectAttempts: session.reconnectAttempts,
+    autoReply: session.aiStats || null
   };
 }
 
@@ -489,7 +537,16 @@ function createSession(uid) {
     // WhatsApp AI conversation state is isolated per connected account.
     aiHistories: new Map(),
     aiQueues: new Map(),
-    aiSeenMessageIds: new Set()
+    aiSeenMessageIds: new Set(),
+    aiStats: {
+      received: 0,
+      replied: 0,
+      failed: 0,
+      ignored: 0,
+      lastInboundAt: null,
+      lastReplyAt: null,
+      lastError: null
+    }
   };
 
   sessions.set(
@@ -511,26 +568,27 @@ function isCurrent(session, generation, socket) {
 function extractIncomingText(message) {
   let content = message?.message;
 
-  // Unwrap common WhatsApp wrappers without attempting to parse media files.
-  for (let i = 0; i < 5 && content; i += 1) {
-    if (content.ephemeralMessage?.message) {
-      content = content.ephemeralMessage.message;
-      continue;
-    }
-    if (content.viewOnceMessage?.message) {
-      content = content.viewOnceMessage.message;
-      continue;
-    }
-    if (content.viewOnceMessageV2?.message) {
-      content = content.viewOnceMessageV2.message;
-      continue;
-    }
-    if (content.documentWithCaptionMessage?.message) {
-      content = content.documentWithCaptionMessage.message;
-      continue;
-    }
-    break;
+  // Unwrap common WhatsApp message wrappers.
+  for (let i = 0; i < 8 && content; i += 1) {
+    const next =
+      content.ephemeralMessage?.message ||
+      content.viewOnceMessage?.message ||
+      content.viewOnceMessageV2?.message ||
+      content.viewOnceMessageV2Extension?.message ||
+      content.documentWithCaptionMessage?.message ||
+      content.editedMessage?.message;
+
+    if (!next) break;
+    content = next;
   }
+
+  const interactiveText =
+    content?.interactiveResponseMessage?.body?.text ||
+    content?.interactiveResponseMessage?.nativeFlowResponseMessage?.paramsJson ||
+    content?.buttonsResponseMessage?.selectedDisplayText ||
+    content?.templateButtonReplyMessage?.selectedDisplayText ||
+    content?.listResponseMessage?.title ||
+    '';
 
   const text =
     content?.conversation ||
@@ -538,12 +596,11 @@ function extractIncomingText(message) {
     content?.imageMessage?.caption ||
     content?.videoMessage?.caption ||
     content?.documentMessage?.caption ||
-    content?.buttonsResponseMessage?.selectedDisplayText ||
-    content?.templateButtonReplyMessage?.selectedDisplayText ||
-    content?.listResponseMessage?.title ||
+    content?.audioMessage?.caption ||
+    interactiveText ||
     '';
 
-  return String(text).trim().slice(0, 4000);
+  return String(text).trim().slice(0, 6000);
 }
 
 function isDirectWhatsAppChat(remoteJid) {
@@ -555,115 +612,324 @@ function isDirectWhatsAppChat(remoteJid) {
   return jid.endsWith('@s.whatsapp.net') || jid.endsWith('@lid');
 }
 
+function contentToText(value, depth = 0) {
+  if (depth > 5 || value == null) return '';
+  if (typeof value === 'string') return value.trim();
+  if (Array.isArray(value)) {
+    return value.map(item => contentToText(item, depth + 1))
+      .filter(Boolean).join('\n').trim();
+  }
+  if (typeof value === 'object') {
+    const direct = [value.text, value.content, value.output_text];
+    for (const candidate of direct) {
+      const found = contentToText(candidate, depth + 1);
+      if (found) return found;
+    }
+  }
+  return '';
+}
+
+function extractFzhAiReply(data) {
+  if (typeof data === 'string') return data.trim();
+  if (!data || typeof data !== 'object') return '';
+
+  const candidates = [
+    data.reply,
+    data.response,
+    data.answer,
+    data.output_text,
+    data.text,
+    data.content,
+    data.output,
+    data.message,
+    data.data?.reply,
+    data.data?.response,
+    data.data?.answer,
+    data.data?.output_text,
+    data.data?.text,
+    data.data?.content,
+    data.data?.output,
+    data.data?.result?.reply,
+    data.data?.result?.response,
+    data.data?.result?.text,
+    data.data?.result?.content,
+    data.result?.data?.reply,
+    data.result?.data?.text,
+    data.result?.reply,
+    data.result?.response,
+    data.result?.answer,
+    data.result?.text,
+    data.result?.content,
+    data.choices?.[0]?.message?.content,
+    data.choices?.[0]?.text,
+    data.output?.[0]?.content,
+    data.response?.output_text
+  ];
+
+  for (const candidate of candidates) {
+    const text = contentToText(candidate);
+    if (text) return text;
+  }
+
+  return '';
+}
+
+function recordAutoReplyError(error, status = null) {
+  autoReplyStats.failed += 1;
+  autoReplyStats.lastErrorAt = new Date().toISOString();
+  autoReplyStats.lastError = String(error?.message || error || 'Unknown error').slice(0, 500);
+  autoReplyStats.lastWorkerHttpStatus = status;
+}
+
+async function requestFzhAiReply(messages, metadata = {}) {
+  const recentMessages = messages.slice(-20);
+  const lastUserMessage = [...recentMessages].reverse()
+    .find(item => item?.role === 'user')?.content || '';
+
+  // Several aliases are sent together to support common Worker request contracts.
+  // A Worker that only reads `messages` can ignore the other fields safely.
+  const payload = {
+    messages: recentMessages,
+    history: recentMessages,
+    message: lastUserMessage,
+    prompt: lastUserMessage,
+    text: lastUserMessage,
+    input: lastUserMessage,
+    conversationId: metadata.conversationId || 'whatsapp',
+    conversation_id: metadata.conversationId || 'whatsapp',
+    source: 'whatsapp',
+    channel: 'whatsapp',
+    sender: metadata.sender || null
+  };
+
+  let lastError = null;
+
+  for (let attempt = 0; attempt <= FZHAI_RETRIES; attempt += 1) {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), FZHAI_TIMEOUT_MS);
+
+    try {
+      const response = await fetch(FZHAI_ENDPOINT, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Accept': 'application/json, text/plain;q=0.9, */*;q=0.8'
+        },
+        body: JSON.stringify(payload),
+        cache: 'no-store',
+        signal: controller.signal
+      });
+
+      autoReplyStats.lastWorkerHttpStatus = response.status;
+      const rawBody = await response.text();
+      let data;
+
+      try {
+        data = JSON.parse(rawBody);
+      } catch {
+        data = rawBody ? { reply: rawBody } : {};
+      }
+
+      const reply = extractFzhAiReply(data);
+      const workerError =
+        data?.error?.message ||
+        data?.error ||
+        data?.message && !reply ? data.message : null;
+
+      if (!response.ok) {
+        throw Object.assign(
+          new Error(String(workerError || `FzhAI Worker HTTP ${response.status}: ${rawBody.slice(0, 300)}`)),
+          { status: response.status }
+        );
+      }
+
+      if (data?.success === false && !reply) {
+        throw Object.assign(
+          new Error(String(workerError || 'FzhAI Worker mengembalikan success=false tanpa balasan.')),
+          { status: response.status }
+        );
+      }
+
+      if (!reply) {
+        throw Object.assign(
+          new Error('Respons Worker diterima, tetapi teks balasan tidak ditemukan. Pastikan Worker mengembalikan reply/response/text atau OpenAI choices[0].message.content.'),
+          { status: response.status }
+        );
+      }
+
+      return reply;
+    } catch (error) {
+      lastError = error;
+      const status = error?.status || null;
+      const nonRetryable = [400, 401, 403, 404, 405, 413, 422].includes(status);
+      if (attempt >= FZHAI_RETRIES || nonRetryable) break;
+      await sleep(700 * (attempt + 1));
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
+
+  throw lastError || new Error('FzhAI tidak mengembalikan balasan.');
+}
+
+function splitWhatsAppReply(text, maxLength = 3500) {
+  const source = String(text || '').trim();
+  if (!source) return [];
+  const chunks = [];
+  let remaining = source;
+
+  while (remaining.length > maxLength) {
+    let cut = remaining.lastIndexOf('\n', maxLength);
+    if (cut < maxLength * 0.55) cut = remaining.lastIndexOf(' ', maxLength);
+    if (cut < maxLength * 0.55) cut = maxLength;
+    chunks.push(remaining.slice(0, cut).trim());
+    remaining = remaining.slice(cut).trim();
+  }
+
+  if (remaining) chunks.push(remaining);
+  return chunks;
+}
+
 async function processIncomingWhatsAppMessage(
   session,
   socket,
   generation,
   message
 ) {
-  if (!botRuntime.enabled || !isCurrent(session, generation, socket)) {
-    return;
-  }
+  if (!isCurrent(session, generation, socket)) return;
 
   const key = message?.key || {};
   const remoteJid = String(key.remoteJid || '');
 
-  // Ignore outgoing messages, groups, status broadcasts and other non-DM chats.
+  // Ignore the bot's own messages and non-private chats to prevent loops/spam.
   if (key.fromMe || !isDirectWhatsAppChat(remoteJid)) {
+    autoReplyStats.ignored += 1;
+    if (session.aiStats) session.aiStats.ignored += 1;
+    return;
+  }
+
+  if (!botRuntime.enabled) {
+    autoReplyStats.ignored += 1;
+    if (session.aiStats) session.aiStats.ignored += 1;
+    logger.warn({ uid: session.uid }, 'Incoming WhatsApp message skipped: HFZZ AI is disabled');
     return;
   }
 
   const messageId = String(key.id || '');
   if (!messageId) return;
 
-  if (!(session.aiSeenMessageIds instanceof Set)) {
-    session.aiSeenMessageIds = new Set();
-  }
-  if (session.aiSeenMessageIds.has(messageId)) return;
+  const dedupeKey = `${remoteJid}:${messageId}`;
+  if (!(session.aiSeenMessageIds instanceof Set)) session.aiSeenMessageIds = new Set();
+  if (session.aiSeenMessageIds.has(dedupeKey)) return;
+  session.aiSeenMessageIds.add(dedupeKey);
 
-  session.aiSeenMessageIds.add(messageId);
-  if (session.aiSeenMessageIds.size > 2000) {
+  if (session.aiSeenMessageIds.size > 3000) {
     const oldest = session.aiSeenMessageIds.values().next().value;
     session.aiSeenMessageIds.delete(oldest);
   }
 
   const incomingText = extractIncomingText(message);
-  if (!incomingText) return;
+  if (!incomingText) {
+    autoReplyStats.ignored += 1;
+    if (session.aiStats) session.aiStats.ignored += 1;
+    logger.info({ uid: session.uid, messageId }, 'Incoming WhatsApp message ignored: no supported text/caption');
+    return;
+  }
+
+  autoReplyStats.received += 1;
+  autoReplyStats.lastInboundAt = new Date().toISOString();
+  if (session.aiStats) {
+    session.aiStats.received += 1;
+    session.aiStats.lastInboundAt = autoReplyStats.lastInboundAt;
+  }
+
+  logger.info({
+    uid: session.uid,
+    chatSuffix: remoteJid.slice(-12),
+    messageId,
+    messageLength: incomingText.length,
+    botEnabled: botRuntime.enabled
+  }, 'HFZZ AI received incoming WhatsApp message');
 
   if (!(session.aiHistories instanceof Map)) session.aiHistories = new Map();
   if (!(session.aiQueues instanceof Map)) session.aiQueues = new Map();
 
-  // Serialize messages from each contact so replies follow the same order.
+  // Process each contact sequentially so conversation history stays ordered.
   const previous = session.aiQueues.get(remoteJid) || Promise.resolve();
-  const task = previous
-    .catch(() => {})
-    .then(async () => {
+  const task = previous.catch(() => {}).then(async () => {
+    if (!botRuntime.enabled || !isCurrent(session, generation, socket)) return;
+
+    const history = session.aiHistories.get(remoteJid) || [];
+    const conversation = [
+      ...history.slice(-18),
+      { role: 'user', content: incomingText }
+    ];
+    const requestMessages = [
+      { role: 'system', content: FZHAI_SYSTEM_PROMPT },
+      ...conversation
+    ];
+
+    try {
+      // Mark as read and show typing while the AI is preparing its answer.
+      try { await socket.readMessages([key]); } catch {}
+      try { await socket.sendPresenceUpdate('composing', remoteJid); } catch {}
+
+      const reply = (await requestFzhAiReply(requestMessages, {
+        conversationId: remoteJid,
+        sender: remoteJid
+      })).slice(0, FZHAI_MAX_REPLY_CHARS);
+
       if (!botRuntime.enabled || !isCurrent(session, generation, socket)) return;
 
-      const history = session.aiHistories.get(remoteJid) || [];
-      history.push({ role: 'user', content: incomingText });
-      const context = history.slice(-20);
+      const chunks = splitWhatsAppReply(reply);
+      if (!chunks.length) throw new Error('HFZZ AI menghasilkan balasan kosong.');
 
-      const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), 45000);
-
-      let reply;
-      try {
-        const response = await fetch(FZHAI_ENDPOINT, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ messages: context }),
-          signal: controller.signal
-        });
-
-        let data;
-        try {
-          data = await response.json();
-        } catch {
-          throw new Error('FzhAI Worker mengirim respons yang bukan JSON.');
-        }
-
-        if (!response.ok || !data?.success) {
-          throw new Error(
-            data?.error || `FzhAI Worker merespons HTTP ${response.status}.`
-          );
-        }
-
-        reply = typeof data.reply === 'string' ? data.reply.trim() : '';
-        if (!reply) throw new Error('FzhAI Worker tidak mengembalikan teks balasan.');
-      } finally {
-        clearTimeout(timeout);
+      for (let index = 0; index < chunks.length; index += 1) {
+        if (!botRuntime.enabled || !isCurrent(session, generation, socket)) return;
+        await socket.sendMessage(
+          remoteJid,
+          { text: chunks[index] },
+          index === 0 ? { quoted: message } : undefined
+        );
       }
 
-      if (!botRuntime.enabled || !isCurrent(session, generation, socket)) return;
+      session.aiHistories.set(remoteJid, [
+        ...conversation,
+        { role: 'assistant', content: reply }
+      ].slice(-20));
 
-      // Keep the reply within a practical WhatsApp message length.
-      reply = reply.slice(0, 6000);
-      await socket.sendMessage(remoteJid, { text: reply }, { quoted: message });
+      autoReplyStats.replied += 1;
+      autoReplyStats.lastReplyAt = new Date().toISOString();
+      autoReplyStats.lastError = null;
+      if (session.aiStats) {
+        session.aiStats.replied += 1;
+        session.aiStats.lastReplyAt = autoReplyStats.lastReplyAt;
+        session.aiStats.lastError = null;
+      }
 
-      history.push({ role: 'assistant', content: reply });
-      session.aiHistories.set(remoteJid, history.slice(-20));
-
-      logger.info(
-        {
-          uid: session.uid,
-          chatSuffix: remoteJid.slice(-12),
-          messageId
-        },
-        'HFZZ AI auto-reply sent'
-      );
-    })
-    .catch(error => {
-      logger.error(
-        {
-          uid: session.uid,
-          chatSuffix: remoteJid.slice(-12),
-          messageId,
-          err: error
-        },
-        'HFZZ AI auto-reply failed'
-      );
-    });
+      logger.info({
+        uid: session.uid,
+        chatSuffix: remoteJid.slice(-12),
+        messageId,
+        replyLength: reply.length,
+        chunks: chunks.length
+      }, 'HFZZ AI auto-reply sent successfully');
+    } catch (error) {
+      recordAutoReplyError(error, error?.status || autoReplyStats.lastWorkerHttpStatus);
+      if (session.aiStats) {
+        session.aiStats.failed += 1;
+        session.aiStats.lastError = autoReplyStats.lastError;
+      }
+      logger.error({
+        uid: session.uid,
+        chatSuffix: remoteJid.slice(-12),
+        messageId,
+        err: error
+      }, 'HFZZ AI auto-reply failed');
+    } finally {
+      try { await socket.sendPresenceUpdate('paused', remoteJid); } catch {}
+    }
+  });
 
   session.aiQueues.set(remoteJid, task);
   try {
@@ -947,10 +1213,19 @@ async function openSocket(
     saveCreds
   );
 
-  // Real WhatsApp incoming-message listener: send direct chats to FzhAI Worker.
+  // Log each real-time message event so missed auto-replies can be diagnosed.
   socket.ev.on('messages.upsert', ({ messages, type }) => {
-    if (type !== 'notify' || !botRuntime.enabled) return;
-    for (const message of messages || []) {
+    if (type !== 'notify') return;
+    const incoming = messages || [];
+    logger.info({
+      uid: session.uid,
+      type,
+      count: incoming.length,
+      botEnabled: botRuntime.enabled,
+      connectionState: session.state
+    }, 'WhatsApp messages.upsert event received');
+
+    for (const message of incoming) {
       void processIncomingWhatsAppMessage(
         session,
         socket,
@@ -1479,9 +1754,11 @@ app.get(
       service:
         'Fzh Project WhatsApp API',
       version:
-        '2.0.0',
+        '2.1.0',
       bot:
-        publicBotInfo()
+        publicBotInfo(),
+      autoReply:
+        publicAutoReplyDiagnostics()
     });
   }
 );
@@ -1494,11 +1771,13 @@ app.get(
       service:
         'Fzh Project WhatsApp API',
       version:
-        '2.0.0',
+        '2.1.0',
       sessions:
         sessions.size,
       bot:
-        publicBotInfo()
+        publicBotInfo(),
+      autoReply:
+        publicAutoReplyDiagnostics()
     });
   }
 );
@@ -1535,6 +1814,53 @@ app.get(
       session:
         publicSession(session)
     });
+  }
+);
+
+app.get(
+  '/api/bot/auto-reply/status',
+  userAuth,
+  (req, res) => {
+    const session = sessions.get(req.user.uid);
+    return res.json({
+      ok: true,
+      bot: publicBotInfo(),
+      autoReply: publicAutoReplyDiagnostics(),
+      session: publicSession(session)
+    });
+  }
+);
+
+app.post(
+  '/api/bot/ai/test',
+  ownerOnly,
+  async (req, res) => {
+    const message = String(req.body?.message || 'Balas singkat: HFZZ AI Worker berhasil diuji.').trim();
+    if (!message || message.length > 2000) {
+      return res.status(400).json({ error: 'Pesan uji harus 1–2000 karakter.' });
+    }
+
+    try {
+      const reply = await requestFzhAiReply([
+        { role: 'system', content: FZHAI_SYSTEM_PROMPT },
+        { role: 'user', content: message }
+      ], { conversationId: 'owner-worker-test', sender: 'owner-test' });
+
+      return res.json({
+        ok: true,
+        workerHttpStatus: autoReplyStats.lastWorkerHttpStatus,
+        reply,
+        autoReply: publicAutoReplyDiagnostics()
+      });
+    } catch (error) {
+      recordAutoReplyError(error, error?.status || autoReplyStats.lastWorkerHttpStatus);
+      logger.error({ err: error }, 'FzhAI Worker test failed');
+      return res.status(502).json({
+        ok: false,
+        error: error?.message || 'FzhAI Worker test gagal.',
+        autoReply: publicAutoReplyDiagnostics()
+      });
+    }
   }
 );
 
@@ -1887,6 +2213,8 @@ app.get(
 
       bot:
         publicBotInfo(),
+      autoReply:
+        publicAutoReplyDiagnostics(),
 
       activeSessions:
         [...sessions.values()]
@@ -2293,7 +2621,7 @@ app.listen(
   '0.0.0.0',
   () => {
     console.log(
-      `Fzh Project WhatsApp API v2.0.0 listening on ${PORT}`
+      `Fzh Project WhatsApp API v2.1.0 listening on ${PORT}`
     );
 
     console.log(
@@ -2309,7 +2637,10 @@ app.listen(
     );
 
     console.log(
-      `HFZZ AI auto-reply: enabled=${botRuntime.enabled}; worker=${new URL(FZHAI_ENDPOINT).origin}`
+      `HFZZ AI auto-reply: enabled=${botRuntime.enabled}; installed=${botRuntime.installed}; worker=${new URL(FZHAI_ENDPOINT).origin}`
+    );
+    console.log(
+      `FzhAI request: timeout=${FZHAI_TIMEOUT_MS}ms; retries=${FZHAI_RETRIES}`
     );
   }
 );
