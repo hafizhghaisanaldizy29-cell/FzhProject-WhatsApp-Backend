@@ -1,0 +1,13 @@
+# Ganti domain agent dengan domain HTTPS milikmu.
+agent.example.com {
+    reverse_proxy 127.0.0.1:8787
+}
+
+# Ganti domain desktop dengan domain HTTPS KasmVNC.
+desktop.example.com {
+    reverse_proxy 127.0.0.1:8444 {
+        transport http {
+            tls_insecure_skip_verify
+        }
+    }
+}
