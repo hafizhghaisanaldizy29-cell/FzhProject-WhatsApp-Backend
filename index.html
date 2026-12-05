@@ -127,9 +127,9 @@ main{padding:40px 0 70px}.hero{display:grid;grid-template-columns:1.15fr .85fr;g
     <div class="modal-actions"><button class="btn btn-primary btn-small" id="closeGuide" type="button">Mengerti</button></div>
   </div>
 </div>
-<script type="module">
-import { initializeApp } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-app.js";
-import { getAuth, signInWithEmailAndPassword, onAuthStateChanged, signOut } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js";
+<script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-app-compat.js" onerror="document.getElementById('apiMessage').textContent='Firebase SDK gagal dimuat. Periksa koneksi internet.'"></script>
+<script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-auth-compat.js" onerror="document.getElementById('apiMessage').textContent='Firebase Auth gagal dimuat. Periksa koneksi internet.'"></script>
+<script>
 
 const API_BASE = window.location.origin;
 const firebaseConfig = {
@@ -142,8 +142,16 @@ const firebaseConfig = {
   measurementId: "G-1YC9LYW3MQ"
 };
 const $ = id => document.getElementById(id);
-const app = initializeApp(firebaseConfig);
-const auth = getAuth(app);
+// Compat SDK menghindari kegagalan pemuatan ES module pada sebagian Android WebView.
+if (!window.firebase || !firebase.initializeApp || !firebase.auth) {
+  throw new Error('Firebase SDK gagal dimuat. Periksa koneksi internet atau pemblokir konten.');
+}
+if (!firebase.apps.length) firebase.initializeApp(firebaseConfig);
+const auth = firebase.auth();
+const authReady = auth.setPersistence(firebase.auth.Auth.Persistence.LOCAL);
+const signInWithEmailAndPassword = (instance, email, password) => instance.signInWithEmailAndPassword(email, password);
+const onAuthStateChanged = (instance, callback) => instance.onAuthStateChanged(callback);
+const signOut = instance => instance.signOut();
 let connectUrl = null;
 let busy = false;
 function message(text, bad=false){ $('apiMessage').textContent=text; $('apiMessage').style.color=bad?'#ffaaaa':''; }
@@ -192,12 +200,12 @@ function connect(){
 $('loginBtn').addEventListener('click',async()=>{
   const email=$('authEmail').value.trim(),password=$('authPassword').value;
   if(!email||!password){message('Isi email dan password Firebase.',true);return;}
-  $('loginBtn').disabled=true;
-  try{await signInWithEmailAndPassword(auth,email,password);$('authPassword').value='';}
-  catch(e){message(e.code==='auth/invalid-credential'?'Email atau password salah.':(e.message||'Login gagal.'),true);}
-  finally{$('loginBtn').disabled=false;}
+  $('loginBtn').disabled=true; $('loginBtn').textContent='Memproses…';
+  try{await authReady; await signInWithEmailAndPassword(auth,email,password);$('authPassword').value='';message('Login berhasil. Memeriksa Cloud PC…');}
+  catch(e){const errors={'auth/invalid-credential':'Email atau password salah.','auth/user-not-found':'Akun Firebase tidak ditemukan.','auth/wrong-password':'Password salah.','auth/invalid-email':'Format email tidak valid.','auth/user-disabled':'Akun Firebase dinonaktifkan.','auth/too-many-requests':'Terlalu banyak percobaan. Coba lagi nanti.','auth/network-request-failed':'Koneksi ke Firebase gagal. Periksa internet.','auth/operation-not-allowed':'Login Email/Password belum diaktifkan di Firebase Authentication.','auth/api-key-not-valid.-please-pass-a-valid-api-key.':'Firebase API key tidak valid.'};message(errors[e.code]||`Login gagal (${e.code||'unknown'}): ${e.message||'Periksa konfigurasi Firebase.'}`,true);}
+  finally{$('loginBtn').disabled=false;$('loginBtn').textContent='Login';}
 });
-$('logoutBtn').addEventListener('click',()=>signOut(auth));
+$('logoutBtn').addEventListener('click',async()=>{try{await signOut(auth);}catch(e){message('Gagal logout: '+(e.message||e),true);}});
 $('refreshStatus').addEventListener('click',refresh);
 $('startDesktop').addEventListener('click',()=>action('/api/studio-cloud/start','Menyalakan Cloud PC'));
 $('stopDesktop').addEventListener('click',()=>action('/api/studio-cloud/stop','Mematikan Cloud PC'));
