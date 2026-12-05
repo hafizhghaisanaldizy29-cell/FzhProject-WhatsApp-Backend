@@ -22,7 +22,8 @@ const OWNER_EMAIL = String(
 
 const rawOrigins = [
   process.env.FRONTEND_ORIGINS,
-  process.env.FRONTEND_ORIGIN
+  process.env.FRONTEND_ORIGIN,
+  process.env.RAILWAY_PUBLIC_DOMAIN ? `https://${process.env.RAILWAY_PUBLIC_DOMAIN}` : ''
 ].filter(Boolean).join(',');
 
 const FRONTEND_ORIGINS = rawOrigins
@@ -131,6 +132,13 @@ app.use(cors({
     'Authorization'
   ]
 }));
+
+// Serve Fzh Studio Cloud from this Railway service; no separate static hosting required.
+const WEB_ROOT = path.join(__dirname, 'public');
+app.use(express.static(WEB_ROOT, { extensions: ['html'] }));
+app.get('/', (_req, res) => {
+  res.sendFile(path.join(WEB_ROOT, 'index.html'));
+});
 
 if (!SERVICE_ACCOUNT_JSON) {
   console.error(
