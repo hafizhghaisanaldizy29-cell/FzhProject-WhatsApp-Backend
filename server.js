@@ -2759,6 +2759,80 @@ app.use(
 
 /*
 |--------------------------------------------------------------------------
+| FZH STUDIO CLOUD CONNECTOR
+|--------------------------------------------------------------------------
+| Cloud desktop berjalan pada mesin Linux dedicated terpisah.
+| Railway hanya menjadi API/auth gateway; tidak menjalankan GUI/GPU.
+*/
+const STUDIO_CLOUD_AGENT_URL = String(process.env.STUDIO_CLOUD_AGENT_URL || '').trim().replace(/\/$/, '');
+const STUDIO_CLOUD_AGENT_KEY = String(process.env.STUDIO_CLOUD_AGENT_KEY || '');
+const STUDIO_CLOUD_CONNECT_URL = String(process.env.STUDIO_CLOUD_CONNECT_URL || '').trim();
+const STUDIO_CLOUD_TIMEOUT_MS = Math.max(3000, Math.min(15000, Number(process.env.STUDIO_CLOUD_TIMEOUT_MS || 8000)));
+
+async function studioCloudRequest(endpoint, method = 'GET') {
+  if (!STUDIO_CLOUD_AGENT_URL || !STUDIO_CLOUD_AGENT_KEY) {
+    const error = new Error('Cloud Desktop belum dikonfigurasi pada Railway.');
+    error.status = 503;
+    throw error;
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), STUDIO_CLOUD_TIMEOUT_MS);
+  try {
+    const response = await fetch(`${STUDIO_CLOUD_AGENT_URL}${endpoint}`, {
+      method,
+      headers: { 'Authorization': `Bearer ${STUDIO_CLOUD_AGENT_KEY}`, 'Accept': 'application/json' },
+      signal: controller.signal
+    });
+    const body = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      const error = new Error(body.error || `Cloud Desktop merespons HTTP ${response.status}.`);
+      error.status = response.status >= 500 ? 502 : response.status;
+      throw error;
+    }
+    return body;
+  } catch (error) {
+    if (error.name === 'AbortError') {
+      const timeout = new Error('Cloud Desktop tidak merespons tepat waktu.');
+      timeout.status = 504;
+      throw timeout;
+    }
+    throw error;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+app.get('/api/studio-cloud/status', userAuth, async (_req, res) => {
+  try {
+    const state = await studioCloudRequest('/health');
+    res.json({ ok: true, configured: true, ...state,
+      connectUrl: state.running && STUDIO_CLOUD_CONNECT_URL ? STUDIO_CLOUD_CONNECT_URL : null });
+  } catch (error) {
+    res.status(error.status || 502).json({ ok: false, configured: Boolean(STUDIO_CLOUD_AGENT_URL && STUDIO_CLOUD_AGENT_KEY), error: error.message });
+  }
+});
+
+app.post('/api/studio-cloud/start', ownerOnly, async (_req, res) => {
+  try {
+    const state = await studioCloudRequest('/start', 'POST');
+    res.json({ ok: true, ...state,
+      connectUrl: STUDIO_CLOUD_CONNECT_URL || null });
+  } catch (error) {
+    res.status(error.status || 502).json({ ok: false, error: error.message });
+  }
+});
+
+app.post('/api/studio-cloud/stop', ownerOnly, async (_req, res) => {
+  try {
+    const state = await studioCloudRequest('/stop', 'POST');
+    res.json({ ok: true, ...state });
+  } catch (error) {
+    res.status(error.status || 502).json({ ok: false, error: error.message });
+  }
+});
+
+/*
+|--------------------------------------------------------------------------
 | STARTUP
 |--------------------------------------------------------------------------
 */
